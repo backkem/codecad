@@ -118,10 +118,10 @@ const materials = {
   "frosted glass": { color: "#ffffff", transmission: 1, roughness: 0.35, ior: 1.5 },
   "bowl steel": { color: "#4a3f38", metallic: 1, roughness: 0.6 },
   // Glowing embers, deep orange. Emission is a radiance in the renderer's
-  // units, cd/m^2 times its lux (1/32000): 0.0016 is 50 cd/m^2, dimmer than
-  // real embers (a few thousand), so they stay orange instead of white at
-  // the night's exposure.
-  embers: { color: "#1a0d08", roughness: 1, emission: { color: "#ff7a2a", strength: 0.0016 } },
+  // units, cd/m^2 times its lux (1/32000): 0.0005 is 16 cd/m^2, far dimmer
+  // than real embers (a few thousand), so they stay orange instead of white
+  // at the night's exposure, seen from above too.
+  embers: { color: "#1a0d08", roughness: 1, emission: { color: "#ff7a2a", strength: 0.0005 } },
 };
 const b = ck.boxOf(cad.parts());
 const c = [(b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2];
@@ -136,7 +136,10 @@ const looks = {
 // The working render (the example's picture) and the night look for the
 // site's viewer (its presentation mode), then both looks path traced.
 await run.render([
-  { as: "iso", view: "iso-sw", ground: true, colorBy: { attr: "member" }, present: { materials, environment: "night", exposure: 12, lights } },
+  {
+    as: "iso", view: "iso-sw", ground: true, colorBy: { attr: "member" },
+    present: { materials, environment: "night", exposure: 12, lights, ground: { material: mat.presets.lawn } },
+  },
 ]);
 // The looks: pictures next to the script, bakes to target/3d-views.
 const site = [];

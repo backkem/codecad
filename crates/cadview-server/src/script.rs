@@ -336,6 +336,28 @@ fn read_file(root: &Path, path: &str) -> Result<String, String> {
     std::fs::read_to_string(&resolved).map_err(|e| format!("read '{path}': {e}"))
 }
 
+/// Read the images that render options `args` name (textures and cards)
+/// into the document, relative to the script and under the same rule as
+/// `cad.readFile`. An image already loaded under that name is kept.
+fn load_images(doc: &mut cadview_core::Document, root: &Path, args: &str) -> Result<(), String> {
+    let a: Value = serde_json::from_str(args).map_err(|e| e.to_string())?;
+    for name in cadview_core::solid::scene::texture_names(&a) {
+        if doc.images.contains_key(&name) {
+            continue;
+        }
+        let resolved = root
+            .join(&name)
+            .canonicalize()
+            .map_err(|e| format!("image '{name}': {e}"))?;
+        if !resolved.starts_with(root) {
+            return Err(format!("image '{name}': path escapes project root"));
+        }
+        let bytes = std::fs::read(&resolved).map_err(|e| format!("image '{name}': {e}"))?;
+        doc.add_image(&name, &bytes)?;
+    }
+    Ok(())
+}
+
 /// `cad.use(name)`: the text of the script `lib/<name>.js` under `root`,
 /// as the JSON `{id, code}`, or `{error}`. A name is a plain word (letters,
 /// digits, `-`, `_`), so it is never a path; the file is read under the
@@ -452,9 +474,13 @@ fn rpc_call(state: &mut RunState, method: &str, args: &str) -> Result<String, St
             .to_string())
         }
         "render" => {
+            load_images(doc, &state.read_base, args)?;
             crate::render::render_to_file(doc, args, &state.write_base).map(|v| v.to_string())
         }
-        "bake3d" => crate::bake::bake_to_file(doc, args, &state.write_base).map(|v| v.to_string()),
+        "bake3d" => {
+            load_images(doc, &state.read_base, args)?;
+            crate::bake::bake_to_file(doc, args, &state.write_base).map(|v| v.to_string())
+        }
         "loadDwg" => {
             let a: Value = serde_json::from_str(args).map_err(|e| e.to_string())?;
             let path_str = a["path"].as_str().ok_or("loadDwg: path required")?;

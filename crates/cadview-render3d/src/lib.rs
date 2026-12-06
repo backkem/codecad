@@ -31,6 +31,7 @@
 pub mod bvh;
 pub mod options;
 pub mod raster;
+pub mod texture;
 pub mod trace;
 
 #[cfg(not(target_arch = "wasm32"))]

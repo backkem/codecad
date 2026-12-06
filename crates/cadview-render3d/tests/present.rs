@@ -5,9 +5,9 @@
 //! images.
 
 use cadview_core::scene3d::{
-    build_frame, pattern_albedo, shapes, srgb_to_linear, Background, Bands, Brushed, Camera3d,
-    Environment, Ground, Light, LightFrame, LightShape, Lighting, Material, NamedView, Pattern,
-    PatternAxis, Projection, Scene3d, Sun,
+    build_frame, card_mesh, pattern_albedo, shapes, srgb_to_linear, Background, Bands, Brushed,
+    Camera3d, Environment, Ground, Image, Light, LightFrame, LightShape, Lighting, Mapping,
+    Material, NamedView, Pattern, PatternAxis, Projection, Scene3d, Sun, Texturing,
 };
 use cadview_core::solid::{Placement, Point3, TriMesh, Vec3};
 use cadview_render3d::trace::{PathTracer, TraceSettings};
@@ -2541,4 +2541,191 @@ fn the_denoiser_keeps_bulbs_seen_against_the_night_sky_sharp() {
     }
     eprintln!("  brightest sky pixel off the row: {worst}");
     assert!(worst <= 2, "light spread into the sky: {worst}");
+}
+
+// ── Image textures ─────────────────────────────────────────────────────
+
+/// A 4 x 1 image: two `left` pixels, then two `right` ones (RGBA).
+fn halves(left: [u8; 4], right: [u8; 4]) -> std::sync::Arc<Image> {
+    std::sync::Arc::new(Image {
+        width: 4,
+        height: 1,
+        rgba: [left, left, right, right].concat(),
+    })
+}
+
+/// A box with a colour map renders, in each half of the map, as the same
+/// box with that half's colour (same seed, so the same paths): within 1 %.
+#[test]
+fn a_textured_part_renders_as_its_texels() {
+    let test = "a_textured_part_renders_as_its_texels";
+    let (red, green) = ([200u8, 60, 50], [50u8, 170, 80]);
+    let env = Environment {
+        zenith: [0.5; 3],
+        horizon: [0.5; 3],
+        ground: [0.1; 3],
+        sun: None,
+        intensity: 1.0,
+        sweep: false,
+        haze: 0.0,
+    };
+    let build = |m: Material, textures| {
+        let mut s = lit_by(env);
+        s.textures = textures;
+        s.add_mesh(
+            &shapes::cuboid(Point3::ORIGIN, Point3::new(100.0, 100.0, 100.0)),
+            Placement::IDENTITY,
+            m,
+        );
+        s.camera = Camera3d::new(NamedView::Front, Projection::Orthographic);
+        s.camera.target = Point3::new(50.0, 50.0, 50.0);
+        s.camera.distance = 80.0 / (s.camera.fov_y * 0.5).tan();
+        s
+    };
+    let textured = Material {
+        roughness: 1.0,
+        ior: 1.0,
+        texture: Some(Texturing {
+            map: Some(0),
+            scale: [100.0, 100.0],
+            ..Texturing::default()
+        }),
+        ..Material::from_srgb8(255, 255, 255)
+    };
+    let plain = |c: [u8; 3]| Material {
+        roughness: 1.0,
+        ior: 1.0,
+        ..Material::from_srgb8(c[0], c[1], c[2])
+    };
+    let mut o = opts(160, 120, 32);
+    o.fit = false;
+    let img = vec![halves(
+        [red[0], red[1], red[2], 255],
+        [green[0], green[1], green[2], 255],
+    )];
+    let Some(t) = radiance(test, &build(textured, img), &o) else {
+        return;
+    };
+    let s = build(plain(red), Vec::new());
+    let r = radiance(test, &s, &o).unwrap();
+    let g = radiance(test, &build(plain(green), Vec::new()), &o).unwrap();
+    // Pure texels: u in (0.13, 0.37) red, (0.63, 0.87) green (front face:
+    // u along +x).
+    let column = |x: f64| pixel_of(&s, 160, 120, Point3::new(x, 0.0, 50.0));
+    let (a0, _) = column(15.0);
+    let (a1, _) = column(35.0);
+    let (b0, _) = column(65.0);
+    let (b1, _) = column(85.0);
+    let (_, y0) = pixel_of(&s, 160, 120, Point3::new(50.0, 0.0, 80.0));
+    let (_, y1) = pixel_of(&s, 160, 120, Point3::new(50.0, 0.0, 20.0));
+    let rows = |y: u32| y > y0 && y < y1;
+    let mean = |r: &Radiance3d, x0: u32, x1: u32| {
+        let mut c = [0.0f64; 3];
+        let mut n = 0.0;
+        for y in 0..r.height {
+            for x in x0 + 1..x1 {
+                if rows(y) {
+                    let p = r.pixels[(y * r.width + x) as usize];
+                    for k in 0..3 {
+                        c[k] += p[k] as f64;
+                    }
+                    n += 1.0;
+                }
+            }
+        }
+        c.map(|v| v / n)
+    };
+    for (what, got, want) in [
+        ("red half", mean(&t, a0, a1), mean(&r, a0, a1)),
+        ("green half", mean(&t, b0, b1), mean(&g, b0, b1)),
+    ] {
+        eprintln!("{what}: textured {got:.4?}, plain {want:.4?}");
+        for k in 0..3 {
+            assert!(
+                (got[k] - want[k]).abs() <= 0.01 * want[k] + 1e-4,
+                "{what} channel {k}"
+            );
+        }
+    }
+}
+
+/// A card's transparent half is a hole for every ray: seen from above
+/// under a high sun, the ground through the hole is as bright as the open
+/// ground (camera rays and shadow rays both pass), and the opaque half
+/// shows the card.
+#[test]
+fn alpha_holes_pass_camera_and_shadow_rays() {
+    let test = "alpha_holes_pass_camera_and_shadow_rays";
+    let (sky, e) = (0.1, 2.0);
+    let mut s = lit_by(Environment {
+        zenith: [sky; 3],
+        horizon: [sky; 3],
+        ground: [0.0; 3],
+        sun: Some(Sun {
+            direction: Vec3::new(0.0, 0.0, 1.0),
+            frame: LightFrame::World,
+            angle_deg: 1.0,
+            irradiance: e,
+            color: [1.0; 3],
+        }),
+        intensity: 1.0,
+        sweep: false,
+        haze: 0.0,
+    });
+    s.textures = vec![halves([20, 20, 20, 255], [255, 255, 255, 0])];
+    s.items.push(cadview_core::scene3d::SceneItem {
+        mesh: std::sync::Arc::new(card_mesh(100.0, 100.0, Vec3::Z)),
+        placement: Placement::translation(0.0, -50.0, 50.0),
+        material: Material {
+            roughness: 1.0,
+            ior: 1.0,
+            texture: Some(Texturing {
+                map: Some(0),
+                mapping: Mapping::Planar(2),
+                scale: [100.0, 100.0],
+                offset: [0.5, 0.0],
+                ..Texturing::default()
+            }),
+            ..Material::from_srgb8(255, 255, 255)
+        },
+        section: None,
+        facing: None,
+    });
+    s.ground = Some(Ground {
+        height: Some(0.0),
+        color: Some([230; 3]),
+        ..Ground::default()
+    });
+    let rho = srgb_to_linear(230);
+    s.camera = Camera3d::new(NamedView::Top, Projection::Orthographic);
+    s.camera.target = Point3::ORIGIN;
+    s.camera.distance = 400.0 / (s.camera.fov_y * 0.5).tan();
+    let mut o = opts(200, 200, 128);
+    o.fit = false;
+    let Some(r) = radiance(test, &s, &o) else {
+        return;
+    };
+    let at = |p: Point3| {
+        let (x, y) = pixel_of(&s, 200, 200, p);
+        let mut sum = 0.0;
+        for dy in 0..5 {
+            for dx in 0..5 {
+                sum += lin_mean(&r.pixels[((y + dy - 2) * 200 + x + dx - 2) as usize]);
+            }
+        }
+        sum / 25.0
+    };
+    let hole = at(Point3::new(25.0, 0.0, 0.0));
+    let card = at(Point3::new(-25.0, 0.0, 50.0));
+    let open = at(Point3::new(150.0, 0.0, 0.0));
+    let want = rho * (sky + e / PI);
+    eprintln!(
+        "through the hole {hole:.4}, open ground {open:.4} (closed form {want:.4}), card {card:.4}"
+    );
+    assert!((open - want).abs() <= 0.03 * want, "open ground");
+    assert!(
+        (hole - open).abs() <= 0.03 * open,
+        "the hole neither shades nor hides the ground"
+    );
+    assert!(card < 0.2 * open, "the opaque half is the dark card");
 }

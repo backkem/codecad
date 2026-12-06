@@ -20,3 +20,5 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 quick-xml = { version = "0.40", features = ["serialize"] }
 printpdf = "0.9"
 mtext = { path = "../mtext" }
+png = "0.18.1"
+zune-jpeg = "0.5"

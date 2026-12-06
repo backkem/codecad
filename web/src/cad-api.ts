@@ -443,6 +443,37 @@ export interface RenderOptions {
    * string is one entry however many bulbs it has.
    */
   lights?: RenderLight[];
+  /**
+   * Alpha cards: textured quads for foliage, grass tufts, flowers and far
+   * tree crowns, thousands per entry (see `cad.cards`). Both renders draw
+   * them; the image's alpha below the cutoff is a hole, for shadows too.
+   */
+  cards?: CardsSpec[];
+}
+
+/**
+ * One entry of the `cards` render option: a card of `size` (width, height
+ * in mm) at each point, its bottom edge centred on the point.
+ */
+export interface CardsSpec {
+  /** A PNG (or JPEG) with alpha, relative to the script. */
+  texture: string;
+  size: [number, number];
+  /** Bottom-centre points; z defaults to 0. */
+  points: ([number, number] | Point3)[];
+  /**
+   * "camera-y" (default): upright, turning about z toward the camera
+   * (grass, flowers, shrubs). "camera": square to the view (a crown seen
+   * from above). A vector: fixed, showing that side.
+   */
+  facing?: "camera-y" | "camera" | Point3;
+  /** Moves each point up to this far in x and y (mm), from `seed`. */
+  jitter?: number;
+  seed?: number;
+  /** Alpha below this is a hole. Default 0.5. */
+  alphaCutoff?: number;
+  /** Tints or changes the surface (colour multiplies the image). */
+  material?: MaterialSpec;
 }
 
 /** One lamp of the `lights` render option (mm, lumens, sRGB). */
@@ -505,6 +536,36 @@ export interface MaterialSpec {
   /** A clear coat (lacquer, gloss paint), 0 to 1, and its roughness. */
   clearcoat?: number;
   clearcoatRoughness?: number;
+  /**
+   * Image textures, paths relative to the script (PNG or JPEG). `map`:
+   * colour (it multiplies `color`, which then defaults to white) and alpha
+   * (below `alphaCutoff` a hole, for shadows too). `normalMap`: a
+   * tangent-space normal map (OpenGL convention). `roughnessMap`: its green
+   * channel multiplies `roughness`. Both renders draw them.
+   */
+  map?: string;
+  normalMap?: string;
+  roughnessMap?: string;
+  /**
+   * How the images lie on the surface, without texture coordinates. "box"
+   * (default): each face takes the plane of the axis nearest its normal.
+   * "planar": straight through along `axis` (default "z", from above).
+   * "cylinder": around z through the part's centre (bark, posts).
+   */
+  projection?: "box" | "planar" | "cylinder";
+  axis?: "x" | "y" | "z";
+  /** mm per repeat, one number or [u, v]. Default 1000. */
+  scale?: number | [number, number];
+  /** Degrees, counter-clockwise. */
+  rotation?: number;
+  /** Shift in repeats, [u, v]. */
+  offset?: [number, number];
+  /** "part" (default): moves with the part. "world": runs on across parts (paving). */
+  space?: "part" | "world";
+  /** Default 0.5; 0 for no holes. */
+  alphaCutoff?: number;
+  /** Strength of the normal map. Default 1. */
+  normalScale?: number;
   /**
    * A pattern without texture coordinates, in the part's own frame.
    * "bands": rings about an axis, seen as grain along it (wood).
@@ -1244,6 +1305,15 @@ export function buildCadApi({
      * an array. unique: each copy gets a definition of its own. attrs are
      * merged into the source's. One part in: one part out; else an array.
      */
+    /**
+     * Check an entry for the `cards` render option and return it, to pass
+     * in `cards: [...]` of cad.render, cad.bake3d or a 3D view. The image is
+     * read when the scene is rendered.
+     */
+    cards: (spec: CardsSpec): CardsSpec => {
+      call("cards", { ...spec });
+      return spec;
+    },
     copy3d: (
       t: PartTarget,
       opts: {

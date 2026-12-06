@@ -72,6 +72,26 @@ pub fn dispatch(doc: &mut Document, method: &str, args: &str) -> Option<R> {
             .and_then(|o| crate::solid::project::view_points(doc, &o))
             .map(|v| v.to_string())
             .map_err(|e| format!("viewPoints: {e}")),
+        // Checks one `cards` render-option entry (cad.cards): how many
+        // cards it makes and the box of their bottom points.
+        "cards" => parse(args)
+            .and_then(|o| crate::solid::scene::cards_entry(&o, "cards"))
+            .map(|e| {
+                let lo = e.points.iter().fold([f64::INFINITY; 3], |a, p| {
+                    [a[0].min(p.x), a[1].min(p.y), a[2].min(p.z)]
+                });
+                let hi = e.points.iter().fold([f64::NEG_INFINITY; 3], |a, p| {
+                    [a[0].max(p.x), a[1].max(p.y), a[2].max(p.z)]
+                });
+                let bounds = if e.points.is_empty() {
+                    Value::Null
+                } else {
+                    json!({"min": lo, "max": hi})
+                };
+                json!({"count": e.points.len(), "texture": e.texture, "size": e.size,
+                       "bounds": bounds})
+                .to_string()
+            }),
         _ => return crate::setquery3d::dispatch(doc, method, args),
     };
     Some(r)

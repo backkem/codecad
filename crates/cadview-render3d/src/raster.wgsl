@@ -44,16 +44,27 @@ struct Item {
     // An emissive part (w = 1): the emission's hue at full brightness
     // (cadview_core::scene3d::working_glow).
     glow: vec4<f32>,
+    // Image textures (render3d::texture::texturing_rows; zeros for none).
+    tex0: vec4<f32>,
+    tex1: vec4<f32>,
+    tex2: vec4<f32>,
+    tex3: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> items: array<Item>;
+// The materials' images (render3d::texture): layers of one size.
+@group(0) @binding(2) var tex: texture_2d_array<f32>;
+@group(0) @binding(3) var tex_samp: sampler;
 
 struct MeshOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) @interpolate(flat) item: u32,
+    // The point and normal in the mesh's own frame (for textures).
+    @location(3) local: vec3<f32>,
+    @location(4) local_n: vec3<f32>,
 };
 
 @vertex
@@ -67,6 +78,74 @@ fn vs_mesh(
     o.world = (items[ii].model * vec4<f32>(p, 1.0)).xyz;
     o.normal = (items[ii].model * vec4<f32>(n, 0.0)).xyz;
     o.item = ii;
+    o.local = p;
+    o.local_n = n;
+    return o;
+}
+
+// What an item's textures make of one fragment: the albedo's factor, the
+// shading normal (world, facing as given), the specular exponent and
+// whether the colour map's alpha makes it a hole.
+struct Textured {
+    albedo: vec3<f32>,
+    n: vec3<f32>,
+    s: f32,
+    hole: bool,
+};
+
+// cadview_core::scene3d::specular_exponent.
+fn specular_exponent(r: f32) -> f32 {
+    let a = pow(clamp(r, 0.02, 1.0), 2.0);
+    return clamp(2.0 / (a * a) - 2.0, 1.0, 4096.0);
+}
+
+// `n` the world normal facing the viewer. Texture coordinates and their
+// screen derivatives are taken first, in uniform control flow.
+fn textured(in: MeshOut, n: vec3<f32>, front: bool) -> Textured {
+    let it = in.item;
+    let r0 = items[it].tex0;
+    let r1 = items[it].tex1;
+    let r2 = items[it].tex2;
+    let r3 = items[it].tex3;
+    let world = r2.z > 0.5;
+    // The projection picks a face by the flat normal (as the tracer does,
+    // from the triangle): derivatives of the position.
+    let fn_world = normalize(cross(dpdx(in.world), dpdy(in.world)));
+    let fn_local = normalize(cross(dpdx(in.local), dpdy(in.local)));
+    var nf = select(fn_local, fn_world, world);
+    let ref_n = select(in.local_n, in.normal, world);
+    if (dot(nf, ref_n) < 0.0) {
+        nf = -nf;
+    }
+    let p = select(in.local, in.world, world);
+    let tp = tex_point(r0, r1, r2, r3, p, nf);
+    let uv = tex_coord(tp.uv);
+    let ddx = dpdx(uv);
+    let ddy = dpdy(uv);
+    var o: Textured;
+    o.albedo = vec3<f32>(1.0);
+    o.n = n;
+    o.s = items[it].mat.y;
+    o.hole = false;
+    if (r0.x > 0.5) {
+        let c = textureSampleGrad(tex, tex_samp, uv, i32(r0.x - 0.5), ddx, ddy);
+        o.albedo = srgb_decode(c.rgb);
+        o.hole = c.a < r1.w;
+    }
+    if (r0.z > 0.5) {
+        let r = textureSampleGrad(tex, tex_samp, uv, i32(r0.z - 0.5), ddx, ddy).g;
+        o.s = specular_exponent(items[it].mat.x * r);
+    }
+    if (r0.y > 0.5) {
+        let texel = textureSampleGrad(tex, tex_samp, uv, i32(r0.y - 0.5), ddx, ddy).rgb;
+        // In the projection's frame, with the stored normal (not flipped).
+        var ns = normalize(select(in.local_n, in.normal, world));
+        var bn = mapped_normal(texel, ns, tp.t, tp.b, r2.w);
+        if (!world) {
+            bn = normalize((items[it].model * vec4<f32>(bn, 0.0)).xyz);
+        }
+        o.n = select(-bn, bn, front);
+    }
     return o;
 }
 
@@ -94,15 +173,20 @@ fn tone_map(c_in: vec3<f32>) -> vec3<f32> {
 
 // cadview_core::scene3d::shade, tone mapped. `n` faces the viewer.
 fn shade(n: vec3<f32>, world: vec3<f32>, it: u32) -> vec3<f32> {
+    return shade_with(n, world, it, vec3<f32>(1.0), items[it].mat.y);
+}
+
+// shade with the albedo multiplied by `tint` and specular exponent `s`
+// (the textures' effect).
+fn shade_with(n: vec3<f32>, world: vec3<f32>, it: u32, tint: vec3<f32>, s: f32) -> vec3<f32> {
     let v = normalize(g.eye.xyz - world * g.eye.w);
     if (items[it].glow.w > 0.5) {
         return items[it].glow.rgb * (0.8 + 0.2 * max(dot(n, v), 0.0));
     }
     let l = g.key.xyz;
     let lf = g.fill.xyz;
-    let base = clamp(items[it].base.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let base = clamp(items[it].base.rgb * tint, vec3<f32>(0.0), vec3<f32>(1.0));
     let metallic = clamp(items[it].base.a, 0.0, 1.0);
-    let s = items[it].mat.y;
     let kd = base * (1.0 - metallic);
     let f0 = vec3<f32>(0.04) + (base - vec3<f32>(0.04)) * metallic;
     var c = g.params.x * (kd + f0) + g.fill.w * kd * max(dot(n, lf), 0.0);
@@ -131,7 +215,11 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     if (!front) {
         n = -n;
     }
-    return vec4<f32>(shade(n, in.world, in.item), 1.0);
+    let t = textured(in, n, front);
+    if (t.hole) {
+        discard;
+    }
+    return vec4<f32>(shade_with(t.n, in.world, in.item, t.albedo, t.s), 1.0);
 }
 
 fn clip_all() -> bool {
@@ -179,10 +267,11 @@ fn fs_mesh_clip(in: MeshOut) -> @location(0) vec4<f32> {
     }
     let removed = select(beyond_any, beyond_all, all_mode);
     let cut_px = select(near_any, near_all, all_mode);
-    if (removed) {
+    let t = textured(in, normalize(in.normal), true);
+    if (removed || t.hole) {
         discard;
     }
-    var c = shade(normalize(in.normal), in.world, in.item);
+    var c = shade_with(t.n, in.world, in.item, t.albedo, t.s);
     let w = g.clip_info.y;
     if (w > 0.0) {
         let cover = clamp(w + 0.5 - cut_px, 0.0, 1.0);

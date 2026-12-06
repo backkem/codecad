@@ -127,6 +127,9 @@ crates/
                               #   presentation: physical Material + Pattern (wood
                               #   bands, brushed), Environment (dome + Sun), exposure,
                               #   Light (point, spot, string of bulbs; lumens, LUX)
+                              #   card_mesh / card_matrix (camera-facing cards)
+      src/texture.rs          # Image (PNG/JPEG decode), Texturing, texture_uv
+                              #   (box/planar/cylinder projection, mirrored in WGSL)
       src/solid/              # 3D parts (docs/3d-design.md)
         part.rs               #   Part (a placed definition + attrs), p_/d_ ids,
                               #   placement maths
@@ -764,7 +767,8 @@ same scene and camera: working (shaded raster with edges and outlines,
 ambient occlusion, an optional ground, clip planes for cutaways) and
 presentation (a progressive path tracer on plain compute shaders:
 `quality: "presentation"`, `spp`, `seed`, `materials`, `environment`,
-`exposure`, `lights` in `cad.render`; design §9, ladder 3D5a). The same scene,
+`exposure`, `lights`, `cards` in `cad.render`; image textures on
+materials in both qualities; design §9, ladder 3D5a). The same scene,
 samples and seed give the same bytes. Named materials live in scripts
 (`examples/3d/lib/materials.js`), never in Rust.
 

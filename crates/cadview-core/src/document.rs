@@ -133,6 +133,11 @@ pub struct Document {
     /// The evaluator a shell supplies for part geometry (`solid::eval`).
     /// Shell state: never synced, serialized or undone.
     pub solids: SolidEnv,
+    /// Decoded images that render options name (a texture's path as the
+    /// script gave it), loaded by the shell ([`Document::add_image`]). A
+    /// cache like `solids`: never synced, serialized or undone; a bake
+    /// carries the ones its options use.
+    pub images: BTreeMap<String, std::sync::Arc<crate::texture::Image>>,
     next_id: u64,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
@@ -176,6 +181,7 @@ impl Document {
             part_defs: BTreeMap::new(),
             parts: Vec::new(),
             solids: SolidEnv::none(),
+            images: BTreeMap::new(),
             next_id: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -246,8 +252,21 @@ impl Document {
     /// a fresh document (JSON, DWG, a rebuild from sync).
     pub fn replace_keeping_solids(&mut self, other: Document) {
         let solids = std::mem::take(&mut self.solids);
+        let images = std::mem::take(&mut self.images);
         *self = other;
         self.solids = solids;
+        self.images.extend(images);
+    }
+
+    /// Decode an image file's bytes and keep it under `name` (the path a
+    /// render option names it by). Returns its size.
+    pub fn add_image(&mut self, name: &str, bytes: &[u8]) -> Result<(u32, u32), String> {
+        let img =
+            crate::texture::decode_image(bytes).map_err(|e| format!("image '{name}': {e}"))?;
+        let size = (img.width, img.height);
+        self.images
+            .insert(name.to_string(), std::sync::Arc::new(img));
+        Ok(size)
     }
 
     /// The largest id in use by an entity, a part or a definition (0 when

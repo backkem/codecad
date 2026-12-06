@@ -26,13 +26,15 @@ use serde_json::Value;
 
 use crate::document::Document;
 use crate::scene3d::{
-    palette_color, srgb_to_linear, Background, Bands, Brushed, Camera3d, ClipMode, ClipPlane,
-    Environment, Ground, LightFrame, Material, Mottle, NamedView, Occlusion, Pattern, PatternAxis,
-    Projection, Scene3d, VIEWER_BACKGROUND,
+    card_mesh, palette_color, srgb_to_linear, Background, Bands, Brushed, Camera3d, CardFacing,
+    ClipMode, ClipPlane, Environment, Ground, Image, LightFrame, Mapping, Material, Mottle,
+    NamedView, Occlusion, Pattern, PatternAxis, Projection, Scene3d, TextureSpace, Texturing,
+    MAX_TEXTURES, VIEWER_BACKGROUND,
 };
 use crate::solid::kernel::Aabb3;
 use crate::solid::part::part_key;
 use crate::solid::types::{Point3, Vec3};
+use std::sync::Arc;
 
 /// Margin the camera fit leaves around the scene (the 2D renderer's).
 const FIT_SPAN: f64 = 1.2;
@@ -43,6 +45,12 @@ pub struct PartsScene {
     pub scene: Scene3d,
     /// Parts drawn.
     pub parts: usize,
+    /// Cards drawn (the `cards` option).
+    pub cards: usize,
+    /// Images the options name that the document has not loaded: drawn
+    /// without them (a shell that reads files loads them first, so for it
+    /// this is empty).
+    pub missing_images: Vec<String>,
     /// Triangles over all drawn parts.
     pub triangles: usize,
     /// Tessellation chord (mm).
@@ -231,11 +239,23 @@ fn pattern(v: &Value, base: &Material, what: &str) -> Result<Pattern, String> {
 /// from `colorBy`): `color` (sRGB), `metallic`, `roughness`,
 /// `transmission`, `ior`, `emission` (a strength, or `{color, strength}`),
 /// `clearcoat`, `clearcoatRoughness`, `pattern`.
-fn material(v: &Value, base: Material, what: &str) -> Result<Material, String> {
+fn material(
+    v: &Value,
+    base: Material,
+    what: &str,
+    tex: &mut Textures<'_>,
+) -> Result<Material, String> {
     if !v.is_object() {
         return Err(format!("{what} is an object of material parameters"));
     }
     let mut m = base;
+    if let Some(t) = texturing(v, what, tex)? {
+        // A colour map shows as it is unless a colour tints it.
+        if t.map.is_some() {
+            m.base_color = [1.0; 3];
+        }
+        m.texture = Some(t);
+    }
     if let Some(c) = v.get("color").filter(|c| !c.is_null()) {
         m.base_color = linear(rgb(c, &format!("{what}.color"))?);
     }
@@ -280,6 +300,376 @@ fn material(v: &Value, base: Material, what: &str) -> Result<Material, String> {
     Ok(m)
 }
 
+/// The images a scene's options name, by index into the scene's list
+/// (`Scene3d::textures`), looked up in the document's images.
+pub struct Textures<'a> {
+    images: &'a std::collections::BTreeMap<String, Arc<Image>>,
+    names: Vec<String>,
+    list: Vec<Arc<Image>>,
+    missing: Vec<String>,
+}
+
+impl<'a> Textures<'a> {
+    pub fn new(doc: &'a Document) -> Textures<'a> {
+        Textures {
+            images: &doc.images,
+            names: Vec::new(),
+            list: Vec::new(),
+            missing: Vec::new(),
+        }
+    }
+
+    /// The index of the image named `name` (a path as the script wrote
+    /// it), or `None` for one the document has not loaded: a viewer
+    /// without the script's files draws the surface without it, and
+    /// [`PartsScene::missing_images`] lists it.
+    fn index(&mut self, name: &str, what: &str) -> Result<Option<u32>, String> {
+        if let Some(i) = self.names.iter().position(|n| n == name) {
+            return Ok(Some(i as u32));
+        }
+        let Some(img) = self.images.get(name) else {
+            if !self.missing.iter().any(|m| m == name) {
+                self.missing.push(name.to_string());
+            }
+            return Ok(None);
+        };
+        if self.list.len() >= MAX_TEXTURES {
+            return Err(format!(
+                "{what}: at most {MAX_TEXTURES} images in one scene"
+            ));
+        }
+        self.names.push(name.to_string());
+        self.list.push(img.clone());
+        Ok(Some((self.list.len() - 1) as u32))
+    }
+
+    /// The images in index order, and the names that were not loaded.
+    pub fn finish(self) -> (Vec<Arc<Image>>, Vec<String>) {
+        (self.list, self.missing)
+    }
+}
+
+/// The texture keys of a material: `map`, `normalMap`, `roughnessMap`
+/// (image paths), `projection` ("box", "planar" or "cylinder"), `axis`
+/// (planar: "x", "y" or "z"), `scale` (mm per repeat, one number or
+/// `[u, v]`), `rotation` (degrees), `offset` (`[u, v]` repeats), `space`
+/// ("part" or "world"), `alphaCutoff` (0..1) and `normalScale`. `None`
+/// when the material names no image.
+fn texturing(v: &Value, what: &str, tex: &mut Textures<'_>) -> Result<Option<Texturing>, String> {
+    let mut image = |key: &str| -> Result<Option<u32>, String> {
+        match v.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => tex.index(s, &format!("{what}.{key}")),
+            Some(_) => Err(format!("{what}.{key} is the path of a PNG or JPEG file")),
+        }
+    };
+    let named = ["map", "normalMap", "roughnessMap"]
+        .iter()
+        .any(|k| v.get(*k).is_some_and(|x| !x.is_null()));
+    let (map, normal, roughness) = (image("map")?, image("normalMap")?, image("roughnessMap")?);
+    if !named {
+        for key in [
+            "projection",
+            "axis",
+            "space",
+            "alphaCutoff",
+            "normalScale",
+            "offset",
+        ] {
+            if v.get(key).is_some_and(|x| !x.is_null()) {
+                return Err(format!(
+                    "{what}.{key} places a texture: give map, normalMap or roughnessMap"
+                ));
+            }
+        }
+        return Ok(None);
+    }
+    let mut t = Texturing {
+        map,
+        normal,
+        roughness,
+        ..Texturing::default()
+    };
+    let loaded = map.is_some() || normal.is_some() || roughness.is_some();
+    let axis = match v.get("axis") {
+        None | Some(Value::Null) => 2,
+        Some(Value::String(a)) if a == "x" => 0,
+        Some(Value::String(a)) if a == "y" => 1,
+        Some(Value::String(a)) if a == "z" => 2,
+        Some(_) => return Err(format!("{what}.axis is \"x\", \"y\" or \"z\"")),
+    };
+    t.mapping = match v.get("projection").and_then(Value::as_str) {
+        None if v.get("projection").is_none_or(Value::is_null) => Mapping::Box,
+        Some("box") => Mapping::Box,
+        Some("planar") => Mapping::Planar(axis),
+        Some("cylinder") => Mapping::Cylinder,
+        _ => {
+            return Err(format!(
+                "{what}.projection is \"box\", \"planar\" or \"cylinder\""
+            ))
+        }
+    };
+    t.space = match v.get("space").and_then(Value::as_str) {
+        None if v.get("space").is_none_or(Value::is_null) => TextureSpace::Part,
+        Some("part") => TextureSpace::Part,
+        Some("world") => TextureSpace::World,
+        _ => return Err(format!("{what}.space is \"part\" or \"world\"")),
+    };
+    let pair = |key: &str, lo: f64, hi: f64| -> Result<Option<[f64; 2]>, String> {
+        let bad = || format!("{what}.{key} is a number or [u, v], each from {lo} to {hi}");
+        let ok = |x: Option<f64>| x.filter(|x| x.is_finite() && (lo..=hi).contains(x));
+        match v.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => ok(n.as_f64()).map(|x| Some([x, x])).ok_or_else(bad),
+            Some(Value::Array(a)) if a.len() == 2 => match (ok(a[0].as_f64()), ok(a[1].as_f64())) {
+                (Some(x), Some(y)) => Ok(Some([x, y])),
+                _ => Err(bad()),
+            },
+            Some(_) => Err(bad()),
+        }
+    };
+    if let Some(s) = pair("scale", 1e-3, 1e7)? {
+        t.scale = s;
+    }
+    if let Some(o) = pair("offset", -1e6, 1e6)? {
+        t.offset = o;
+    }
+    if let Some(r) = num(v, "rotation", what, -3600.0, 3600.0)? {
+        t.rotation = r;
+    }
+    if let Some(c) = num(v, "alphaCutoff", what, 0.0, 1.0)? {
+        t.cutoff = c;
+    }
+    if let Some(k) = num(v, "normalScale", what, 0.0, 10.0)? {
+        t.normal_strength = k;
+    }
+    Ok(loaded.then_some(t))
+}
+
+/// The image paths `o` (a render option object) names: in `materials`
+/// (its map's entries and default), the ground's material and `cards`.
+/// A shell reads them into the document ([`Document::add_image`]) before
+/// it builds the scene.
+pub fn texture_names(o: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |v: Option<&Value>, keys: &[&str]| {
+        if let Some(v) = v {
+            for k in keys {
+                if let Some(Value::String(s)) = v.get(*k) {
+                    if !out.contains(s) {
+                        out.push(s.clone());
+                    }
+                }
+            }
+        }
+    };
+    let keys = ["map", "normalMap", "roughnessMap"];
+    if let Some(m) = o.get("materials") {
+        if let Some(Value::Object(map)) = m.get("map") {
+            for e in map.values() {
+                add(Some(e), &keys);
+            }
+        }
+        add(m.get("default"), &keys);
+    }
+    add(o.get("ground").and_then(|g| g.get("material")), &keys);
+    if let Some(Value::Array(cards)) = o.get("cards") {
+        for c in cards {
+            add(Some(c), &["texture"]);
+            add(c.get("material"), &keys);
+        }
+    }
+    out
+}
+
+/// The most cards one scene may hold, over all entries.
+pub const MAX_CARDS: usize = 200_000;
+
+/// One entry of the `cards` option, checked: `{texture, size: [w, h],
+/// points: [[x, y, z?], ...], facing?: "camera-y" | "camera" | [nx, ny,
+/// nz], jitter?, seed?, material?}`. Each point is the middle of a card's
+/// bottom edge; `jitter` moves each one up to that far in x and y (from
+/// `seed`), `material` tints or changes the surface (colour, roughness,
+/// ...).
+pub struct CardsEntry {
+    pub texture: String,
+    pub size: [f64; 2],
+    pub points: Vec<Point3>,
+    pub facing: Result<CardFacing, Vec3>,
+    pub material: Option<Value>,
+}
+
+/// Read entry `i` of the `cards` option.
+pub fn cards_entry(c: &Value, what: &str) -> Result<CardsEntry, String> {
+    let known = [
+        "texture",
+        "size",
+        "points",
+        "facing",
+        "jitter",
+        "seed",
+        "material",
+        "alphaCutoff",
+    ];
+    let Value::Object(m) = c else {
+        return Err(format!(
+            "{what} is {{texture, size, points, facing?, jitter?, seed?}}"
+        ));
+    };
+    if let Some(k) = m.keys().find(|k| !known.contains(&k.as_str())) {
+        return Err(format!(
+            "{what}.{k} is not a card key ({})",
+            known.join(", ")
+        ));
+    }
+    let texture = match c.get("texture") {
+        Some(Value::String(s)) => s.clone(),
+        _ => return Err(format!("{what}.texture is the path of a PNG or JPEG file")),
+    };
+    let size = match c.get("size") {
+        Some(Value::Array(a)) if a.len() == 2 => {
+            let f = |v: &Value| v.as_f64().filter(|x| x.is_finite() && *x > 0.0 && *x < 1e6);
+            match (f(&a[0]), f(&a[1])) {
+                (Some(w), Some(h)) => [w, h],
+                _ => return Err(format!("{what}.size is [width, height] in mm, each > 0")),
+            }
+        }
+        _ => return Err(format!("{what}.size is [width, height] in mm")),
+    };
+    let pts = match c.get("points") {
+        Some(Value::Array(a)) => a,
+        _ => return Err(format!("{what}.points is a list of [x, y] or [x, y, z]")),
+    };
+    let jitter = num(c, "jitter", what, 0.0, 1e6)?.unwrap_or(0.0);
+    let seed = match c.get("seed") {
+        None | Some(Value::Null) => 1u32,
+        Some(v) => v
+            .as_u64()
+            .filter(|s| *s <= u32::MAX as u64)
+            .ok_or_else(|| format!("{what}.seed is a whole number from 0 to 4294967295"))?
+            as u32,
+    };
+    let mut points = Vec::with_capacity(pts.len());
+    for (k, p) in pts.iter().enumerate() {
+        let xyz: Option<Vec<f64>> = p.as_array().and_then(|a| {
+            (a.len() == 2 || a.len() == 3)
+                .then(|| {
+                    a.iter()
+                        .map(|x| x.as_f64().filter(|x| x.is_finite()))
+                        .collect()
+                })
+                .flatten()
+        });
+        let Some(xyz) = xyz else {
+            return Err(format!("{what}.points[{k}] is [x, y] or [x, y, z]"));
+        };
+        let h = |salt: u32| {
+            crate::scene3d::pcg_hash(seed ^ pcg_hash_pair(k as u32, salt)) as f64 / 4_294_967_296.0
+        };
+        points.push(Point3::new(
+            xyz[0] + jitter * (2.0 * h(1) - 1.0),
+            xyz[1] + jitter * (2.0 * h(2) - 1.0),
+            xyz.get(2).copied().unwrap_or(0.0),
+        ));
+    }
+    let facing = match c.get("facing") {
+        None | Some(Value::Null) => Ok(CardFacing::CameraY),
+        Some(Value::String(f)) if f == "camera-y" => Ok(CardFacing::CameraY),
+        Some(Value::String(f)) if f == "camera" => Ok(CardFacing::Camera),
+        Some(v @ Value::Array(_)) => Err(p3(v, &format!("{what}.facing"))
+            .ok()
+            .and_then(|p| Vec3::new(p.x, p.y, p.z).normalized())
+            .ok_or_else(|| format!("{what}.facing as a normal is a non-zero [x, y, z]"))?),
+        Some(_) => {
+            return Err(format!(
+                "{what}.facing is \"camera-y\", \"camera\" or a normal [x, y, z]"
+            ))
+        }
+    };
+    let mut material = c.get("material").filter(|m| !m.is_null()).cloned();
+    if let Some(a) = c.get("alphaCutoff").filter(|a| !a.is_null()) {
+        let m = material.get_or_insert_with(|| Value::Object(Default::default()));
+        if let Value::Object(o) = m {
+            o.insert("alphaCutoff".into(), a.clone());
+        }
+    }
+    Ok(CardsEntry {
+        texture,
+        size,
+        points,
+        facing,
+        material,
+    })
+}
+
+fn pcg_hash_pair(a: u32, b: u32) -> u32 {
+    crate::scene3d::pcg_hash(a ^ crate::scene3d::pcg_hash(b))
+}
+
+/// Add the `cards` option's cards to `scene`: one shared mesh per entry,
+/// one item per card.
+fn add_cards(scene: &mut Scene3d, o: &Value, tex: &mut Textures<'_>) -> Result<usize, String> {
+    let list = match o.get("cards") {
+        None | Some(Value::Null) => return Ok(0),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err("cards is a list of {texture, size, points, ...}".into()),
+    };
+    let mut total = 0;
+    for (i, c) in list.iter().enumerate() {
+        let what = format!("cards[{i}]");
+        let e = cards_entry(c, &what)?;
+        total += e.points.len();
+        if total > MAX_CARDS {
+            return Err(format!("at most {MAX_CARDS} cards in one scene"));
+        }
+        // Cards whose image is not loaded are left out (see Textures).
+        let Some(image) = tex.index(&e.texture, &format!("{what}.texture"))? else {
+            continue;
+        };
+        let [w, h] = e.size;
+        let base = Material {
+            roughness: 0.8,
+            texture: Some(Texturing {
+                map: Some(image),
+                mapping: Mapping::Planar(1),
+                scale: [w, h],
+                offset: [0.5, 0.0],
+                ..Texturing::default()
+            }),
+            ..Material::from_srgb8(255, 255, 255)
+        };
+        let mut material = base;
+        if let Some(m) = &e.material {
+            material = crate::solid::scene::material(m, base, &format!("{what}.material"), tex)?;
+            // The card's own image and placement stay.
+            if let (Some(mut t), Some(b)) = (material.texture, base.texture) {
+                t.map = b.map;
+                t.mapping = b.mapping;
+                t.scale = b.scale;
+                t.offset = b.offset;
+                t.space = TextureSpace::Part;
+                t.rotation = 0.0;
+                material.texture = Some(t);
+            }
+        }
+        let (normal, facing) = match e.facing {
+            Ok(f) => (Vec3::new(0.0, -1.0, 0.0), Some(f)),
+            Err(n) => (n, None),
+        };
+        let mesh = Arc::new(card_mesh(w, h, normal));
+        for p in e.points {
+            scene.items.push(crate::scene3d::SceneItem {
+                mesh: mesh.clone(),
+                placement: crate::solid::types::Placement::translation(p.x, p.y, p.z),
+                material,
+                section: None,
+                facing,
+            });
+        }
+    }
+    Ok(total)
+}
+
 /// The `materials` render option: `{attr, map: {value: material}, default?}`.
 /// A part whose attribute value is a key of `map` gets that material over
 /// its `colorBy` colour; other parts get `default`, or keep the colour as a
@@ -291,7 +681,7 @@ struct MaterialMap {
 }
 
 impl MaterialMap {
-    fn from_options(o: &Value) -> Result<MaterialMap, String> {
+    fn from_options(o: &Value, tex: &mut Textures<'_>) -> Result<MaterialMap, String> {
         let none = MaterialMap {
             attr: None,
             map: Vec::new(),
@@ -324,15 +714,25 @@ impl MaterialMap {
         };
         // Check every entry now, so a mistake shows even when no part uses it.
         for (k, entry) in &m.map {
-            material(entry, Material::default(), &format!("materials.map.{k}"))?;
+            material(
+                entry,
+                Material::default(),
+                &format!("materials.map.{k}"),
+                tex,
+            )?;
         }
         if let Some(d) = &m.default {
-            material(d, Material::default(), "materials.default")?;
+            material(d, Material::default(), "materials.default", tex)?;
         }
         Ok(m)
     }
 
-    fn material_of(&self, p: &crate::solid::Part, base: Material) -> Material {
+    fn material_of(
+        &self,
+        p: &crate::solid::Part,
+        base: Material,
+        tex: &mut Textures<'_>,
+    ) -> Material {
         let value = self
             .attr
             .as_ref()
@@ -352,7 +752,7 @@ impl MaterialMap {
             });
         match entry {
             // Checked in from_options.
-            Some((what, e)) => material(e, base, &what).unwrap_or(base),
+            Some((what, e)) => material(e, base, &what, tex).unwrap_or(base),
             None => base,
         }
     }
@@ -802,7 +1202,8 @@ pub fn parts_scene(doc: &Document, o: &Value, pixels: (u32, u32)) -> Result<Part
     for (i, p) in doc.parts.iter().enumerate() {
         colors.insert(p.id, color_of(p, i));
     }
-    let materials = MaterialMap::from_options(o)?;
+    let mut tex = Textures::new(doc);
+    let materials = MaterialMap::from_options(o, &mut tex)?;
     let mut triangles = 0;
     for p in &parts {
         let def = &doc.part_defs[&p.def];
@@ -812,8 +1213,9 @@ pub fn parts_scene(doc: &Document, o: &Value, pixels: (u32, u32)) -> Result<Part
         triangles += mesh.triangles.len();
         let [r, g, b] = colors[&p.id];
         let base = Material::from_srgb8(r, g, b);
-        scene.add_shared(mesh, p.placement, materials.material_of(p, base));
+        scene.add_shared(mesh, p.placement, materials.material_of(p, base, &mut tex));
     }
+    let cards = add_cards(&mut scene, o, &mut tex)?;
     if let Some(env) = o.get("environment").filter(|v| !v.is_null()) {
         scene.environment = environment(env)?;
     }
@@ -868,7 +1270,7 @@ pub fn parts_scene(doc: &Document, o: &Value, pixels: (u32, u32)) -> Result<Part
             );
             let material = match g.get("material") {
                 None | Some(Value::Null) => None,
-                Some(m) => Some(material(m, base, "ground.material")?),
+                Some(m) => Some(material(m, base, "ground.material", &mut tex)?),
             };
             scene.ground = Some(Ground {
                 height: g.get("height").and_then(Value::as_f64),
@@ -915,8 +1317,12 @@ pub fn parts_scene(doc: &Document, o: &Value, pixels: (u32, u32)) -> Result<Part
         }
     }
 
+    let (textures, missing_images) = tex.finish();
+    scene.textures = textures;
     Ok(PartsScene {
         scene,
+        cards,
+        missing_images,
         parts: parts.len(),
         triangles,
         chord,
@@ -926,7 +1332,7 @@ pub fn parts_scene(doc: &Document, o: &Value, pixels: (u32, u32)) -> Result<Part
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -943,13 +1349,17 @@ mod tests {
             },
             "default": {"roughness": 0.9}
         }});
-        let m = MaterialMap::from_options(&o).unwrap();
+        let doc = Document::new();
+        let mut tex = Textures::new(&doc);
+        let tex = &mut tex;
+        let m = MaterialMap::from_options(&o, tex).unwrap();
         assert_eq!(m.attr.as_deref(), Some("material"));
         let base = Material::from_srgb8(10, 20, 30);
         let oak = material(
             &m.map.iter().find(|(k, _)| k == "oak").unwrap().1,
             base,
             "t",
+            tex,
         )
         .unwrap();
         assert_eq!(oak.base_color, [0xb0, 0x8a, 0x5a].map(srgb_to_linear));
@@ -966,6 +1376,7 @@ mod tests {
             &m.map.iter().find(|(k, _)| k == "glass").unwrap().1,
             base,
             "t",
+            tex,
         )
         .unwrap();
         assert_eq!((glass.transmission, glass.ior), (1.0, 1.52));
@@ -975,6 +1386,7 @@ mod tests {
             &m.map.iter().find(|(k, _)| k == "lamp").unwrap().1,
             base,
             "t",
+            tex,
         )
         .unwrap();
         assert_eq!(lamp.emission, [4.0, 4.0 * srgb_to_linear(128), 0.0]);
@@ -982,6 +1394,7 @@ mod tests {
             &m.map.iter().find(|(k, _)| k == "turned").unwrap().1,
             base,
             "t",
+            tex,
         )
         .unwrap();
         assert!(matches!(
@@ -1001,9 +1414,9 @@ mod tests {
             json!({"materials": {"attr": "m", "map": {"oak": {"ior": 0.5}}}}),
             json!({"materials": {"attr": "m", "default": {"emission": "bright"}}}),
         ] {
-            assert!(MaterialMap::from_options(&bad).is_err(), "{bad}");
+            assert!(MaterialMap::from_options(&bad, tex).is_err(), "{bad}");
         }
-        assert!(MaterialMap::from_options(&json!({}))
+        assert!(MaterialMap::from_options(&json!({}), tex)
             .unwrap()
             .map
             .is_empty());
@@ -1179,5 +1592,168 @@ mod tests {
         ]}))
         .unwrap_err();
         assert!(e.contains("powerPerBulb"), "{e}");
+    }
+
+    /// A small PNG: `w` x `h` pixels of `rgba`.
+    pub(crate) fn png_bytes(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut bytes, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wr = enc.write_header().unwrap();
+        let data: Vec<u8> = (0..w * h).flat_map(|_| rgba).collect();
+        wr.write_image_data(&data).unwrap();
+        drop(wr);
+        bytes
+    }
+
+    #[test]
+    fn materials_read_texture_keys() {
+        let mut doc = Document::new();
+        doc.add_image("brick.png", &png_bytes(4, 2, [200, 80, 60, 255]))
+            .unwrap();
+        doc.add_image("n.png", &png_bytes(2, 2, [128, 128, 255, 255]))
+            .unwrap();
+        let mut tex = Textures::new(&doc);
+        let base = Material::from_srgb8(10, 20, 30);
+        let m = material(
+            &json!({"map": "brick.png", "normalMap": "n.png", "projection": "planar",
+                    "axis": "y", "scale": [215, 65], "rotation": 90, "space": "world",
+                    "alphaCutoff": 0.3}),
+            base,
+            "m",
+            &mut tex,
+        )
+        .unwrap();
+        let t = m.texture.unwrap();
+        assert_eq!(m.base_color, [1.0; 3], "a map shows untinted");
+        assert_eq!((t.map, t.normal, t.roughness), (Some(0), Some(1), None));
+        assert_eq!(t.mapping, Mapping::Planar(1));
+        assert_eq!((t.scale, t.rotation, t.cutoff), ([215.0, 65.0], 90.0, 0.3));
+        assert_eq!(t.space, TextureSpace::World);
+        // The same image twice is one entry; a colour tints the map.
+        let m2 = material(
+            &json!({"map": "brick.png", "color": "#808080"}),
+            base,
+            "m",
+            &mut tex,
+        )
+        .unwrap();
+        assert_eq!(m2.texture.unwrap().map, Some(0));
+        assert!(m2.base_color[0] < 0.3);
+        // An image that is not loaded leaves the surface untextured.
+        let m3 = material(
+            &json!({"map": "missing.png", "scale": 10}),
+            base,
+            "m",
+            &mut tex,
+        )
+        .unwrap();
+        assert_eq!(m3.texture, None);
+        let (list, missing) = tex.finish();
+        assert_eq!((list.len(), missing), (2, vec!["missing.png".to_string()]));
+        // Mistakes.
+        let mut tex = Textures::new(&doc);
+        for (bad, says) in [
+            (json!({"map": 3}), "path"),
+            (
+                json!({"map": "brick.png", "projection": "sphere"}),
+                "projection",
+            ),
+            (json!({"map": "brick.png", "scale": [0, 10]}), "scale"),
+            (json!({"projection": "box"}), "give map"),
+        ] {
+            let e = material(&bad, base, "m", &mut tex).unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn texture_names_lists_every_image_once() {
+        let o = json!({
+            "materials": {"attr": "m", "map": {"a": {"map": "a.png", "normalMap": "n.png"},
+                                               "b": {"map": "a.png"}},
+                          "default": {"roughnessMap": "r.jpg"}},
+            "ground": {"material": {"map": "grass.png"}},
+            "cards": [{"texture": "tuft.png", "size": [100, 200], "points": []}]
+        });
+        assert_eq!(
+            texture_names(&o),
+            ["a.png", "n.png", "r.jpg", "grass.png", "tuft.png"]
+        );
+    }
+
+    #[test]
+    fn cards_entries_jitter_reproducibly_and_check_their_keys() {
+        let c = json!({"texture": "t.png", "size": [300, 500], "points": [[0, 0], [1000, 0, 50]],
+                       "jitter": 40, "seed": 7});
+        let a = cards_entry(&c, "c").unwrap();
+        let b = cards_entry(&c, "c").unwrap();
+        assert_eq!(a.points, b.points);
+        assert_eq!(a.points[1].z, 50.0);
+        assert!(a
+            .points
+            .iter()
+            .all(|p| p.x.abs() <= 1040.0 && p.y.abs() <= 40.0));
+        assert_ne!(a.points[0], Point3::ORIGIN, "jitter moves it");
+        assert_eq!(a.facing, Ok(CardFacing::CameraY));
+        let fixed = cards_entry(
+            &json!({"texture": "t.png", "size": [1, 1], "points": [],
+                                         "facing": [0, 0, 2]}),
+            "c",
+        )
+        .unwrap();
+        assert_eq!(fixed.facing, Err(Vec3::Z));
+        for (bad, says) in [
+            (json!({"size": [1, 1], "points": []}), "texture"),
+            (
+                json!({"texture": "t.png", "size": [1], "points": []}),
+                "size",
+            ),
+            (
+                json!({"texture": "t.png", "size": [1, 1], "points": [[1]]}),
+                "points[0]",
+            ),
+            (
+                json!({"texture": "t.png", "size": [1, 1], "points": [], "facing": "up"}),
+                "facing",
+            ),
+            (
+                json!({"texture": "t.png", "size": [1, 1], "points": [], "spacing": 3}),
+                "spacing",
+            ),
+        ] {
+            let e = cards_entry(&bad, "c").err().unwrap();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn cards_turn_toward_the_eye() {
+        use crate::scene3d::{card_matrix, mat_vec};
+        let at = crate::solid::types::Placement::translation(100.0, 0.0, 0.0);
+        // Viewer up and off to +x +y: an upright card turns about z only.
+        let eye = [1100.0, 1000.0, 3000.0, 1.0];
+        let m = card_matrix(&at, CardFacing::CameraY, eye, Vec3::Z);
+        let shown = mat_vec(&m, [0.0, -1.0, 0.0, 0.0]);
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            (shown[0] - s).abs() < 1e-12 && (shown[1] - s).abs() < 1e-12 && shown[2].abs() < 1e-12
+        );
+        assert_eq!(mat_vec(&m, [0.0, 0.0, 1.0, 0.0]), [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(mat_vec(&m, [0.0, 0.0, 0.0, 1.0]), [100.0, 0.0, 0.0, 1.0]);
+        // A full billboard faces the eye itself.
+        let m = card_matrix(&at, CardFacing::Camera, eye, Vec3::Z);
+        let shown = mat_vec(&m, [0.0, -1.0, 0.0, 0.0]);
+        let toward = Vec3::new(1000.0, 1000.0, 3000.0).normalized().unwrap();
+        assert!((Vec3::new(shown[0], shown[1], shown[2]) - toward).length() < 1e-12);
+        // The mesh: bottom edge on the origin, facing -y, no edges.
+        let mesh = card_mesh(300.0, 500.0, Vec3::new(0.0, -1.0, 0.0));
+        let b = mesh.bounds.unwrap();
+        assert_eq!(
+            (b.min.x, b.max.x, b.min.z, b.max.z),
+            (-150.0, 150.0, 0.0, 500.0)
+        );
+        assert!(mesh.sharp_edges.is_empty());
     }
 }

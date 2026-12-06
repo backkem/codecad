@@ -32,6 +32,7 @@ pub mod solid;
 pub mod spline;
 pub mod sync;
 pub mod text;
+pub mod texture;
 
 // Re-export all public items so `use cadview_core::*` keeps working.
 pub use dispatch::*;

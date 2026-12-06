@@ -74,7 +74,8 @@ struct Instance {
     to_object: mat4x4<f32>,
     to_world: mat4x4<f32>,
     // x: root node of the mesh's BVH, y: material index, z: 1 + its entry
-    // in the light table if it emits light (0 if not), w unused.
+    // in the light table if it emits light (0 if not), w: 1 if its colour
+    // map cuts holes (alpha test in traversal).
     info: vec4<u32>,
 };
 
@@ -96,6 +97,11 @@ struct Mat {
     pat_misc: vec4<f32>,
     // section colour of cut faces
     section: vec4<f32>,
+    // Image textures (render3d::texture::texturing_rows; zeros for none).
+    tex0: vec4<f32>,
+    tex1: vec4<f32>,
+    tex2: vec4<f32>,
+    tex3: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -117,6 +123,13 @@ struct Mat {
 // radiance of lights the camera saw directly (which the denoiser leaves
 // alone; the luminance^2 is of the rest).
 @group(0) @binding(8) var<storage, read_write> aux: array<vec4<f32>>;
+// The materials' images (render3d::texture): layers of one size.
+@group(0) @binding(9) var tex: texture_2d_array<f32>;
+@group(0) @binding(10) var tex_samp: sampler;
+
+// Distance travelled along the path before the current ray (the camera
+// ray's length so far), for the textures' level of detail.
+var<private> ray_len: f32 = 0.0;
 
 const PI: f32 = 3.14159265358979;
 const INF: f32 = 3.0e38;
@@ -200,7 +213,67 @@ struct Surface {
     emission: vec3<f32>,
     // Unit pattern axis in world space (the anisotropy direction).
     axis: vec3<f32>,
+    // A normal map's shading normal, world space (w 1), or none (w 0).
+    bump: vec4<f32>,
 };
+
+// The texture lookup of material m at a surface point: its mesh-frame
+// point and normal and its world point and normal (the projection works
+// in one of the two), at mip level `lod`.
+struct TexAt {
+    pt: TexPoint,
+    // The frame's normal, and whether the frame is the world.
+    n: vec3<f32>,
+    world: bool,
+};
+
+fn tex_at(m: Mat, pm: vec3<f32>, nm: vec3<f32>, pw: vec3<f32>, nw: vec3<f32>) -> TexAt {
+    var o: TexAt;
+    o.world = m.tex2.z > 0.5;
+    let p = select(pm, pw, o.world);
+    o.n = select(nm, nw, o.world);
+    o.pt = tex_point(m.tex0, m.tex1, m.tex2, m.tex3, p, o.n);
+    return o;
+}
+
+fn tex_sample(layer: f32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
+    return textureSampleLevel(tex, tex_samp, tex_coord(uv), i32(layer - 0.5), lod);
+}
+
+// Is the surface of an alpha-tested material a hole here? (mip 0)
+fn alpha_hole(m: Mat, pm: vec3<f32>, nm: vec3<f32>, pw: vec3<f32>, nw: vec3<f32>) -> bool {
+    let at = tex_at(m, pm, nm, pw, nw);
+    return tex_sample(m.tex0.x, at.pt.uv, 0.0).a < m.tex1.w;
+}
+
+// The textures' effect on surface s of material m (see tex_at for the
+// points and normals; n_shade the interpolated normal in the same frames
+// as nm and nw; dist the ray's length to the point).
+fn textured(s_in: Surface, m: Mat, pm: vec3<f32>, nm: vec3<f32>, pw: vec3<f32>, nw: vec3<f32>, ns_mesh: vec3<f32>, ns_world: vec3<f32>, to_world: mat4x4<f32>, dist: f32) -> Surface {
+    var s = s_in;
+    let at = tex_at(m, pm, nm, pw, nw);
+    // Mip level: the pixel's footprint over the size of a texel.
+    let lod = max(log2(max(footprint(dist) / max(m.tex3.w, 1e-9), 1.0)), 0.0);
+    if (m.tex0.x > 0.5) {
+        let c = tex_sample(m.tex0.x, at.pt.uv, lod);
+        s.albedo = s.albedo * srgb_decode(c.rgb);
+    }
+    if (m.tex0.z > 0.5) {
+        let r = tex_sample(m.tex0.z, at.pt.uv, lod).g;
+        s.r_along = clamp(s.r_along * r, 0.0, 1.0);
+        s.r_across = clamp(s.r_across * r, 0.0, 1.0);
+    }
+    if (m.tex0.y > 0.5) {
+        let texel = tex_sample(m.tex0.y, at.pt.uv, lod).rgb;
+        let ns = select(ns_mesh, ns_world, at.world);
+        var bn = mapped_normal(texel, normalize(ns), at.pt.t, at.pt.b, m.tex2.w);
+        if (!at.world) {
+            bn = normalize((to_world * vec4<f32>(bn, 0.0)).xyz);
+        }
+        s.bump = vec4<f32>(bn, 1.0);
+    }
+    return s;
+}
 
 fn surface_at(m: Mat, p_mesh: vec3<f32>, to_world: mat4x4<f32>) -> Surface {
     var s: Surface;
@@ -216,6 +289,7 @@ fn surface_at(m: Mat, p_mesh: vec3<f32>, to_world: mat4x4<f32>) -> Surface {
     s.coat_roughness = clamp(m.coat.x, 0.0, 1.0);
     s.emission = max(m.emission.rgb, vec3<f32>(0.0));
     s.axis = normalize((to_world * vec4<f32>(m.pat_axis.xyz, 0.0)).xyz);
+    s.bump = vec4<f32>(0.0);
     let kind = u32(m.coat.y + 0.5);
     if (kind == 1u) {
         let st = clamp(m.pat_color.w, 0.0, 1.0);
@@ -383,6 +457,18 @@ fn trace(o: vec3<f32>, d: vec3<f32>, tmax_in: f32, any_hit: bool) -> Hit {
                         if (h.x < best.t) {
                             if (clip_count() > 0u && removed(o + d * h.x)) {
                                 continue;
+                            }
+                            if (inst.info.w == 1u) {
+                                let tri = tris[ti];
+                                var ngm = normalize(cross(tri.e1.xyz, tri.e2.xyz));
+                                // Outward, as the stored normals point.
+                                if (dot(ngm, data[bitcast<u32>(tri.p0.w)].xyz) < 0.0) {
+                                    ngm = -ngm;
+                                }
+                                let ngw = normalize((inst.to_world * vec4<f32>(ngm, 0.0)).xyz);
+                                if (alpha_hole(materials[inst.info.y], lo + ld * h.x, ngm, o + d * h.x, ngw)) {
+                                    continue;
+                                }
                             }
                             best.t = h.x;
                             best.inst = ii;
@@ -1123,6 +1209,7 @@ struct HitInfo {
 
 fn ground_surface() -> Surface {
     var s: Surface;
+    s.bump = vec4<f32>(0.0);
     s.albedo = g.ground.rgb;
     s.metallic = 0.0;
     s.r_along = 1.0;
@@ -1159,7 +1246,14 @@ fn find_hit(o: vec3<f32>, d: vec3<f32>) -> HitInfo {
                 vec4<f32>(0.0, 0.0, 1.0, 0.0),
                 vec4<f32>(0.0, 0.0, 0.0, 1.0),
             );
-            h.s = surface_at(materials[g.counts.y], h.p, id);
+            let gm = materials[g.counts.y];
+            h.s = surface_at(gm, h.p, id);
+            if (gm.tex0.x + gm.tex0.y + gm.tex0.z > 0.5) {
+                h.s = textured(h.s, gm, h.p, h.n, h.p, h.n, h.n, h.n, id, ray_len + tg);
+                if (h.s.bump.w > 0.5) {
+                    h.n = h.s.bump.xyz;
+                }
+            }
         } else {
             h.s = ground_surface();
         }
@@ -1181,6 +1275,19 @@ fn find_hit(o: vec3<f32>, d: vec3<f32>) -> HitInfo {
     let nm = data[i0].xyz * w0 + data[i1].xyz * hit.u + data[i2].xyz * hit.v;
     h.n = normalize((inst.to_world * vec4<f32>(nm, 0.0)).xyz);
     h.s = surface_at(m, pm, inst.to_world);
+    if (m.tex0.x + m.tex0.y + m.tex0.z > 0.5) {
+        // The flat normal, outward as the stored normals point (the
+        // projection picks a face by it, as the working render does).
+        var ngm = normalize(cross(tri.e1.xyz, tri.e2.xyz));
+        if (dot(ngm, nm) < 0.0) {
+            ngm = -ngm;
+        }
+        let ngw = normalize((inst.to_world * vec4<f32>(ngm, 0.0)).xyz);
+        h.s = textured(h.s, m, pm, ngm, h.p, ngw, nm, h.n, inst.to_world, ray_len + hit.t);
+        if (h.s.bump.w > 0.5) {
+            h.n = h.s.bump.xyz;
+        }
+    }
     // Seen through a cut: the inside of a closed part. Shade it as the cap
     // on the plane the ray last crossed, flat section colour.
     if (clip_count() > 0u && dot(h.ng, d) > 0.0) {
@@ -1432,8 +1539,10 @@ fn trace_path(px: vec2<f32>) {
     var prev_w = 0.0;
     let lit = light_count() > 0u;
     let max_bounces = g.params.y;
+    ray_len = 0.0;
     for (var bounce = 0u; bounce <= max_bounces; bounce++) {
         let h = find_hit(o, d);
+        ray_len += select(h.t, 0.0, h.kind == 0u);
         if (bounce == 0u && (g.params.z & 8u) != 0u) {
             record_aux(o, d, h);
         }

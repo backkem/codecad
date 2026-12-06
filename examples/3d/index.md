@@ -264,3 +264,21 @@ isometric view at night is the presentation render.
 ![Play tower at night](13-garden-night-night.png)
 
 ![Play tower at night, isometric, path traced](13-garden-night-render.png)
+
+## 14 - A garden corner in image textures and alpha cards
+
+A brick wall with a coping and a bench, a terrace of klinkers, a step, a
+lawn and a tree, all textured from images in [textures/](textures/) (drawn
+by [make-textures.mjs](textures/make-textures.mjs) from simple rules, no
+photographs). The wall uses the box projection with a colour map and a
+normal map at one repeat per two courses of bricks; the terrace is several
+slabs under one planar projection in the world frame, so the bond runs on
+across their joints; the trunk uses the cylinder projection. The lawn is
+3 000 grass tufts and 400 flowers as alpha cards that turn toward the camera
+about z, and the tree's crown is one card facing the camera; the image's
+transparent pixels are holes for shadows too. The picture is the working
+render; the presentation render follows.
+
+[JS source](14-garden-textures.js)
+
+![Garden corner, path traced](14-garden-textures-render.png)

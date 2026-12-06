@@ -130,7 +130,7 @@ const GLOBALS_SIZE: usize = (14 + MAX_CLIP_PLANES + 2 + 3 * MAX_PORTALS + 1) * 1
 /// Bytes of the denoiser's guides per pixel (four vec4).
 const AUX_SIZE: u64 = 64;
 const INSTANCE_SIZE: usize = 2 * 64 + 16;
-const MATERIAL_SIZE: usize = 9 * 16;
+const MATERIAL_SIZE: usize = 13 * 16;
 const TRI_SIZE: usize = 48;
 /// Most emitting parts sampled directly (more emit, found only by paths).
 pub const MAX_EMITTERS: usize = 128;
@@ -275,6 +275,7 @@ pub struct PathTracer {
     state: Option<State>,
     stats: TraceStats,
     pass_spp: u32,
+    textures: Option<crate::texture::GpuTextures>,
 }
 
 fn push_f32(buf: &mut Vec<u8>, values: &[f32]) {
@@ -554,7 +555,9 @@ impl PathTracer {
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("render3d_trace"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("trace.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}\n{}", crate::texture::WGSL, include_str!("trace.wgsl")).into(),
+            ),
         });
         let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("render3d_resolve"),
@@ -593,6 +596,8 @@ impl PathTracer {
                 storage(6, true, cs),
                 storage(7, false, cs),
                 storage(8, false, cs),
+                crate::texture::layout_entries(9, cs)[0],
+                crate::texture::layout_entries(9, cs)[1],
             ],
         });
         let denoise_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -679,6 +684,7 @@ impl PathTracer {
             state: None,
             stats: TraceStats::default(),
             pass_spp: 1,
+            textures: None,
         }
     }
 
@@ -956,17 +962,18 @@ impl PathTracer {
     /// (at index `frame.items.len()`).
     fn materials(frame: &Frame3d<'_>) -> Vec<u8> {
         let mut out = Vec::with_capacity((frame.items.len() + 1) * MATERIAL_SIZE);
+        let layer = crate::texture::layer_size(frame.textures.iter().map(|i| i.as_ref()));
         let entries = frame
             .items
             .iter()
-            .map(|it| (it.material, it.pattern, it.section_color))
+            .map(|it| (it.material, it.pattern, it.section_color, it.centre))
             .chain(
                 frame
                     .ground
                     .and_then(|g| g.material)
-                    .map(|(m, pf)| (m, pf, [0.0; 3])),
+                    .map(|(m, pf)| (m, pf, [0.0; 3], cadview_core::solid::Point3::ORIGIN)),
             );
-        for (m, pf, section) in entries {
+        for (m, pf, section, centre) in entries {
             let (kind, scale, color, strength, warp, aniso, circular) = match m.pattern {
                 Pattern::Flat => (0.0, 1.0, [0.0; 3], 0.0, 0.0, 0.0, 0.0),
                 Pattern::Bands(b) => (1.0, b.spacing, b.color, b.strength, b.warp, 0.0, 0.0),
@@ -1000,6 +1007,9 @@ impl PathTracer {
             push_f32(&mut out, &v4(color, strength));
             push_f32(&mut out, &[warp as f32, aniso as f32, circular, 0.0]);
             push_f32(&mut out, &v4(section, 0.0));
+            for row in crate::texture::texturing_rows(&m, [centre.x, centre.y, centre.z], layer) {
+                push_f32(&mut out, &row);
+            }
         }
         if out.is_empty() {
             out.resize(MATERIAL_SIZE, 0);
@@ -1077,9 +1087,15 @@ impl PathTracer {
             let to_object = mat_inverse(&it.model).unwrap_or(cadview_core::scene3d::IDENTITY4);
             push_f32(&mut b, &mat_f32(&to_object));
             push_f32(&mut b, &mat_f32(&it.model));
+            let alpha = crate::texture::alpha_tested(&it.material, frame.textures);
             push_u32(
                 &mut b,
-                &[roots[&mesh_key(it.mesh)], i as u32, table.emitter_of[i], 0],
+                &[
+                    roots[&mesh_key(it.mesh)],
+                    i as u32,
+                    table.emitter_of[i],
+                    u32::from(alpha),
+                ],
             );
             inst.push(b);
         }
@@ -1107,6 +1123,12 @@ impl PathTracer {
             }
         }
         let materials = Self::materials(frame);
+        let textures = crate::texture::GpuTextures::ensure(
+            &mut self.textures,
+            device,
+            gpu.queue,
+            frame.textures,
+        );
         let make = |label, mut data: Vec<u8>, usage| {
             if data.is_empty() {
                 data.resize(32, 0);
@@ -1176,6 +1198,14 @@ impl PathTracer {
                 entry(6, &mat_buf),
                 entry(7, &accum),
                 entry(8, &aux),
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&textures.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::Sampler(&textures.sampler_level),
+                },
             ],
         });
         let resolve_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1299,6 +1329,9 @@ impl PathTracer {
             }
         }
         k.extend_from_slice(&frame.exposure.to_le_bytes());
+        for t in frame.textures {
+            k.extend_from_slice(&(Arc::as_ptr(t) as usize as u64).to_le_bytes());
+        }
         for l in &frame.lights {
             k.extend_from_slice(&(l.centers.len() as u64).to_le_bytes());
             let spot = l

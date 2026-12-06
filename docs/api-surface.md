@@ -1107,6 +1107,58 @@ Example 13 (`examples/3d/13-garden-night.js`) lights the play tower with a
 wall lantern, path bollards, fairy lights and a fire bowl, at dusk and at
 night.
 
+#### Image textures and alpha cards
+
+A material may name images (PNG or JPEG, paths relative to the script,
+read as `cad.readFile` reads, when the scene is rendered or baked):
+
+| key | |
+|-----|---|
+| `map` | colour and alpha: its RGB (sRGB) multiplies `color`, which then defaults to white; alpha below `alphaCutoff` (default 0.5, 0 for none) is a hole |
+| `normalMap` | tangent-space normals (OpenGL convention, green up the image), scaled by `normalScale` (default 1) |
+| `roughnessMap` | its green channel multiplies `roughness` |
+| `projection` | `"box"` (default): each face takes the plane of the axis nearest its normal, read the right way round from outside; `"planar"`: straight through along `axis` (`"x"`, `"y"`, default `"z"`); `"cylinder"`: around z through the part's box centre, a whole number of repeats round |
+| `scale` | mm per repeat, a number or `[u, v]` (default 1000) |
+| `rotation`, `offset` | degrees counter-clockwise; shift in repeats `[u, v]` |
+| `space` | `"part"` (default: the texture moves with the part) or `"world"` (it runs on across parts, as paving across slabs) |
+
+No texture coordinates are needed: the projection maps the surface point
+(`scene3d::texture_uv`, mirrored by both renders). Both renders draw the
+textures (the working render with mipmaps and 8x anisotropic filtering,
+the tracer at a level of detail from the pixel's footprint); the working
+render shades with the key and fill light as before. A hole is a hole for
+every ray: camera rays, shadow rays toward the sun and the lamps, and
+reflections. Images are resampled to square layers of one size (the next
+power of two of the largest side, at most 1024), up to 64 in a scene. The
+ground's `material` takes textures too (the presentation render draws it;
+the working render draws the ground's colour).
+
+`cards` (a render option, like `lights`) draws textured quads for foliage:
+grass tufts, flowers, distant tree crowns. One entry is any number of cards
+(200 000 in a scene):
+
+```js
+const grass = cad.cards({
+  texture: "textures/grass.png", size: [220, 330],      // mm
+  points: [[x, y], [x, y, z], ...],                    // bottom-centre of each card
+  facing: "camera-y",   // upright, turning about z (default); "camera": square to the view; or a normal [x, y, z]
+  jitter: 40, seed: 3,  // moves each point up to 40 mm in x and y, reproducibly
+  alphaCutoff: 0.5, material: { roughness: 0.9 },   // optional
+});
+cad.render({ ..., cards: [grass, flowers, crown] });
+```
+
+`cad.cards` checks an entry and returns it. Facing is resolved for each
+render and, in the viewer, each frame. Cards are alpha-tested (cut out, not
+blended, so they sort for free), double-sided, cast shadows through their
+holes and draw no edges. A bake carries the images its options name, so the
+site's viewer draws them without the script's files; a live view whose
+document has not loaded an image draws the surface without it.
+
+Example 14 (`examples/3d/14-garden-textures.js`) textures a brick wall,
+klinker paving and a trunk, and plants a lawn of 3 400 grass and flower
+cards and a tree whose crown is one card.
+
 ### Prebaked scenes: `cad.bake3d`
 
 A server script writes what a viewer without a kernel needs: the parts,

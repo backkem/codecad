@@ -991,12 +991,14 @@ dependencies = [
  "i_overlay",
  "kurbo",
  "mtext",
+ "png",
  "printpdf",
  "quick-xml 0.40.1",
  "serde",
  "serde_json",
  "skrifa 0.26.6",
  "yrs",
+ "zune-jpeg",
 ]
 
 [[package]]

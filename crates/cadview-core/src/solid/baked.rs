@@ -26,6 +26,11 @@
 //! magic or version. Shared definitions are stored once, and so are
 //! definitions with equal features: entries are matched to definitions by
 //! the evaluation cache's content key, computed on load.
+//!
+//! Format 2 adds, after the body, the images the options name (textures
+//! and cards, `solid::scene::texture_names`) as bincode `(name, PNG
+//! bytes)` pairs, so a viewer draws them without the script's files.
+//! Format 1 files (no images) still load.
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
@@ -40,13 +45,14 @@ use super::part::{def_to_bytes, part_key, tool_defs, Part};
 use super::types::{DefId, Feature, PartDef, Placement, Point3, ToolRef};
 use super::wire::{Wire, WireBox, WireMass};
 use crate::document::Document;
+use crate::texture::Image;
 
 /// First bytes of every bake.
 pub const MAGIC: [u8; 4] = *b"CCB3";
 
 /// The body layout. Bump it with any change to [`FileBody`] or to what its
 /// fields mean; readers refuse other versions.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// The image size (shorter side, device pixels) the default chord is
 /// chosen for: a quarter pixel at this size, the same rule as `cad.render`
@@ -226,10 +232,19 @@ pub fn bake(doc: &Document, options: &Value) -> Result<(Vec<u8>, BakeReport), St
             .map(|k| by_key.remove(k).expect("listed"))
             .collect(),
     };
+    let mut images: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in super::scene::texture_names(&opts) {
+        let img = doc
+            .images
+            .get(&name)
+            .ok_or_else(|| format!("bake: the image '{name}' the options name is not loaded"))?;
+        images.push((name, encode_png(img)?));
+    }
     let mut out = Vec::new();
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     out.extend(bincode::serialize(&body).map_err(|e| format!("bake: {e}"))?);
+    out.extend(bincode::serialize(&images).map_err(|e| format!("bake: {e}"))?);
     let report = BakeReport {
         parts: doc.parts.len(),
         defs: doc.part_defs.len(),
@@ -253,7 +268,22 @@ pub struct Baked {
     pub options: Value,
     pub defs: BTreeMap<DefId, PartDef>,
     pub parts: Vec<Part>,
+    /// The images the options name, decoded.
+    pub images: BTreeMap<String, Arc<Image>>,
     evaluator: Arc<BakedEvaluator>,
+}
+
+/// An image as PNG bytes (RGBA, 8 bits).
+fn encode_png(img: &Image) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut enc = png::Encoder::new(&mut bytes, img.width, img.height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().map_err(|e| format!("bake: {e}"))?;
+    w.write_image_data(&img.rgba)
+        .map_err(|e| format!("bake: {e}"))?;
+    w.finish().map_err(|e| format!("bake: {e}"))?;
+    Ok(bytes)
 }
 
 impl std::fmt::Debug for Baked {
@@ -274,14 +304,25 @@ impl Baked {
             return Err("not a CodeCAD prebaked 3D scene".into());
         }
         let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
-        if version != FORMAT_VERSION {
+        if version != FORMAT_VERSION && version != 1 {
             return Err(format!(
                 "prebaked 3D scene format {version}; this build reads format {FORMAT_VERSION} \
                  (bake it again with this version)"
             ));
         }
-        let body: FileBody = bincode::deserialize(&bytes[8..])
-            .map_err(|e| format!("prebaked 3D scene is damaged: {e}"))?;
+        let damaged = |e: bincode::Error| format!("prebaked 3D scene is damaged: {e}");
+        let mut rest = &bytes[8..];
+        let body: FileBody = bincode::deserialize_from(&mut rest).map_err(damaged)?;
+        let mut images = BTreeMap::new();
+        if version >= 2 {
+            let list: Vec<(String, Vec<u8>)> =
+                bincode::deserialize_from(&mut rest).map_err(damaged)?;
+            for (name, png) in list {
+                let img = crate::texture::decode_image(&png)
+                    .map_err(|e| format!("prebaked 3D scene: image '{name}': {e}"))?;
+                images.insert(name, Arc::new(img));
+            }
+        }
         let model: Model = serde_json::from_str(&body.model)
             .map_err(|e| format!("prebaked 3D scene model: {e}"))?;
         let options: Value = serde_json::from_str(&body.options)
@@ -316,6 +357,7 @@ impl Baked {
             options,
             defs,
             parts: model.parts,
+            images,
             evaluator: Arc::new(BakedEvaluator {
                 kernel: body.kernel,
                 by_key,
@@ -340,6 +382,7 @@ impl Baked {
         doc.part_defs = self.defs.clone();
         doc.parts = self.parts.clone();
         doc.solids = self.env();
+        doc.images = self.images.clone();
         doc
     }
 
@@ -618,5 +661,31 @@ mod tests {
         assert!(Baked::from_bytes(&bytes).unwrap_err().contains("format 9"));
         let e = bake(&Document::new(), &json!({})).unwrap_err();
         assert!(e.contains("kernel"), "{e}");
+    }
+
+    #[test]
+    fn a_bake_carries_the_images_its_options_name() {
+        let mut d = assembly();
+        let png = crate::solid::scene::tests::png_bytes(3, 2, [10, 200, 30, 128]);
+        d.add_image("tex/grass.png", &png).unwrap();
+        d.add_image("unused.png", &png).unwrap();
+        let opts = json!({"materials": {"default": {"map": "tex/grass.png"}}});
+        let (bytes, _) = bake(&d, &opts).unwrap();
+        let b = Baked::from_bytes(&bytes).unwrap();
+        assert_eq!(b.images.keys().collect::<Vec<_>>(), ["tex/grass.png"]);
+        assert_eq!(*b.images["tex/grass.png"], *d.images["tex/grass.png"]);
+        // The viewer's document draws them.
+        let viewer = b.document();
+        let s = crate::solid::scene::parts_scene(&viewer, &b.options, (64, 64)).unwrap();
+        assert_eq!(s.scene.textures.len(), 1);
+        // A format 1 file (no images after the body) still loads.
+        let (v2, _) = bake(&d, &json!({})).unwrap();
+        let mut v1 = v2.clone();
+        v1.truncate(v1.len() - 8); // the empty image list: a u64 length
+        v1[4] = 1;
+        assert!(Baked::from_bytes(&v1).unwrap().images.is_empty());
+        // An image the options name must be loaded.
+        let e = bake(&assembly(), &opts).unwrap_err();
+        assert!(e.contains("not loaded"), "{e}");
     }
 }

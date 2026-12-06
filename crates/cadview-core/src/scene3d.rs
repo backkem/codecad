@@ -32,6 +32,7 @@
 
 use crate::render::FIT_MARGIN;
 use crate::solid::{Aabb3, Placement, Point3, TriMesh, Vec3};
+pub use crate::texture::{texture_uv, Image, Mapping, TextureSpace, Texturing, MAX_TEXTURES};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -387,6 +388,9 @@ pub struct Material {
     pub clearcoat_roughness: f64,
     /// A procedural surface pattern that needs no texture coordinates.
     pub pattern: Pattern,
+    /// Image textures and how they lie on the surface
+    /// ([`crate::texture`]); both renders draw them.
+    pub texture: Option<Texturing>,
 }
 
 impl Material {
@@ -402,6 +406,7 @@ impl Material {
             clearcoat: 0.0,
             clearcoat_roughness: 0.1,
             pattern: Pattern::Flat,
+            texture: None,
         }
     }
 
@@ -1770,6 +1775,86 @@ pub struct SceneItem {
     /// sRGB colour of this part's cut faces in a cutaway view; `None` for
     /// [`default_section_color`].
     pub section: Option<[u8; 3]>,
+    /// A card that turns toward the camera in every frame ([`card_matrix`]);
+    /// `None` for an item drawn at its placement.
+    pub facing: Option<CardFacing>,
+}
+
+/// How a card turns toward the camera ([`card_matrix`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardFacing {
+    /// Upright, turning about the world's z axis only (grass, flowers,
+    /// shrubs).
+    CameraY,
+    /// Square to the view, its top toward the screen's top (a crown seen
+    /// from above).
+    Camera,
+}
+
+/// A card's mesh: a `width` x `height` rectangle, its bottom edge centred
+/// on the origin, in the plane through `normal` (the side it shows) with
+/// its top toward +z as far as the normal allows. For a camera-facing card
+/// the normal is -y ([`card_matrix`] turns -y toward the eye). Two
+/// triangles, no edges to draw.
+pub fn card_mesh(width: f64, height: f64, normal: Vec3) -> RenderMesh {
+    let n = normal.normalized().unwrap_or(Vec3::new(0.0, -1.0, 0.0));
+    // Up on the card: +z made square to the normal (or +y for a card
+    // lying flat).
+    let up = (Vec3::Z - n.scale(n.z))
+        .normalized()
+        .unwrap_or_else(|| (Vec3::Y - n.scale(n.y)).normalized().unwrap_or(Vec3::Y));
+    // Right as seen from the side the normal points to.
+    let right = up.cross(n);
+    let (hw, h) = (0.5 * width, height);
+    let at = |x: f64, z: f64| Point3::ORIGIN + right.scale(x) + up.scale(z);
+    let positions = vec![at(-hw, 0.0), at(hw, 0.0), at(hw, h), at(-hw, h)];
+    let bounds = bounds_of(positions.iter().copied());
+    RenderMesh {
+        positions,
+        normals: vec![n; 4],
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+        face_normals: vec![n; 2],
+        sharp_edges: Vec::new(),
+        smooth_edges: Vec::new(),
+        bounds,
+    }
+}
+
+/// The model matrix of a camera-facing card at `placement` (its
+/// translation; the rotation is ignored) for a frame whose viewer is at
+/// `eye` ([`Frame3d::eye`]) with screen-up `up`: the card's -y (the side
+/// [`card_mesh`] shows) turns toward the viewer, about z only for
+/// [`CardFacing::CameraY`].
+pub fn card_matrix(placement: &Placement, facing: CardFacing, eye: [f64; 4], up: Vec3) -> Mat4 {
+    let t = placement.translation;
+    let p = Point3::new(t.x, t.y, t.z);
+    let toward = Vec3::new(
+        eye[0] - p.x * eye[3],
+        eye[1] - p.y * eye[3],
+        eye[2] - p.z * eye[3],
+    );
+    let (f, z) = match facing {
+        CardFacing::CameraY => {
+            let f = Vec3::new(toward.x, toward.y, 0.0)
+                .normalized()
+                .or_else(|| Vec3::new(-up.x, -up.y, 0.0).normalized())
+                .unwrap_or(Vec3::new(0.0, -1.0, 0.0));
+            (f, Vec3::Z)
+        }
+        CardFacing::Camera => {
+            let f = toward.normalized().unwrap_or(Vec3::new(0.0, -1.0, 0.0));
+            let z = (up - f.scale(up.dot(f))).normalized().unwrap_or(Vec3::Z);
+            (f, z)
+        }
+    };
+    let y = -f;
+    let x = y.cross(z);
+    [
+        [x.x, x.y, x.z, 0.0],
+        [y.x, y.y, y.z, 0.0],
+        [z.x, z.y, z.z, 0.0],
+        [t.x, t.y, t.z, 1.0],
+    ]
 }
 
 /// Default background of a 3D render: a light neutral grey (sRGB). Edges,
@@ -2270,6 +2355,9 @@ pub struct Scene3d {
     /// Lights of the presentation render (at most [`MAX_LIGHTS`]); the
     /// working render ignores them.
     pub lights: Vec<Light>,
+    /// The images materials refer to by index ([`Texturing`]), at most
+    /// [`MAX_TEXTURES`].
+    pub textures: Vec<Arc<Image>>,
 }
 
 impl Default for Scene3d {
@@ -2290,6 +2378,7 @@ impl Default for Scene3d {
             exposure: 0.0,
             portals: Vec::new(),
             lights: Vec::new(),
+            textures: Vec::new(),
         }
     }
 }
@@ -2313,6 +2402,7 @@ impl Scene3d {
             placement,
             material,
             section: None,
+            facing: None,
         });
     }
 
@@ -2481,6 +2571,9 @@ pub struct FrameItem<'a> {
     pub edges: Vec<[u32; 2]>,
     /// Where the material's pattern sits on this item ([`pattern_frame`]).
     pub pattern: PatternFrame,
+    /// The centre of the mesh's box, mesh frame: the axis of a cylinder
+    /// texture projection ([`texture_uv`]).
+    pub centre: Point3,
 }
 
 /// The ground as a backend draws it: a square of side `2 half_size` about
@@ -2600,6 +2693,8 @@ pub struct Frame3d<'a> {
     /// The scene's lights (at most [`MAX_LIGHTS`]); a light that is not
     /// valid ([`FrameLight::of`]) or has no power is left out.
     pub lights: Vec<FrameLight>,
+    /// The images the items' materials refer to ([`Texturing`]).
+    pub textures: &'a [Arc<Image>],
     pub items: Vec<FrameItem<'a>>,
 }
 
@@ -2759,13 +2854,17 @@ pub fn build_frame(scene: &Scene3d, width: u32, height: u32) -> Frame3d<'_> {
         exposure: exposure_scale(scene.exposure),
         portals: scene.portals.iter().take(MAX_PORTALS).copied().collect(),
         lights: frame_lights(&scene.lights),
+        textures: &scene.textures,
         items: scene
             .items
             .iter()
             .enumerate()
             .filter(|(_, it)| !it.mesh.triangles.is_empty())
             .map(|(index, it)| {
-                let model = placement_matrix(&it.placement);
+                let model = match it.facing {
+                    None => placement_matrix(&it.placement),
+                    Some(f) => card_matrix(&it.placement, f, eye, cam.up()),
+                };
                 let edges = if scene.edges.is_some() {
                     visible_edges(&it.mesh, &model, eye)
                 } else {
@@ -2781,6 +2880,7 @@ pub fn build_frame(scene: &Scene3d, width: u32, height: u32) -> Frame3d<'_> {
                     ),
                     edges,
                     pattern: pattern_frame(&it.material, &it.mesh, index),
+                    centre: it.mesh.bounds.map_or(Point3::ORIGIN, |b| box_center(&b)),
                 }
             })
             .collect(),

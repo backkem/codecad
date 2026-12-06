@@ -795,6 +795,55 @@ dusk and night, in real light units. Reference: `docs/api-surface.md`,
   lights other than spheres; textured emission; caustics from lamps behind
   thick glass (shadow rays are not bent).
 
+### 3D5a, image textures and alpha cards (2026-12-06)
+
+Images on materials without texture coordinates, and camera-facing cards
+for foliage. Reference: `docs/api-surface.md`, "Image textures and alpha
+cards"; example 14.
+
+- **Images** (`texture::Image`, `Document::add_image`): PNG and JPEG
+  decoded in the core (pure Rust, so the browser decodes bakes too), held by
+  the document under the path the script named, like the solid cache (not
+  synced or undone). The server reads the images a render's or bake's
+  options name, relative to the script and under `cad.readFile`'s rule. A
+  bake (format 2) carries the images its options use as PNG; format 1 files
+  still load. A scene whose document lacks an image draws without it and
+  lists it (`PartsScene::missing_images`).
+- **Mapping** (`texture::texture_uv`, mirrored in WGSL by both renders):
+  box, planar (x, y, z) and cylinder projections in the part's frame or the
+  world's, scale in mm per repeat, rotation, offset. Colour maps multiply
+  the colour (sRGB decoded after filtering), normal maps tilt the shading
+  normal in the projection's tangent frame, roughness maps scale roughness.
+  The projection picks a box face by the flat normal turned outward, so
+  both renders pick the same face. Layers of one square size with a full mip
+  chain; the working render samples with screen derivatives and 8x
+  anisotropy, the tracer at a level from the pixel footprint along the path.
+- **Holes**: alpha below the cutoff is no surface for any ray: the tracer
+  tests it during traversal (only instances whose map has transparent
+  pixels), so camera rays, shadow rays to the sun and to lamps, and
+  reflections all pass; the working render discards the fragment.
+- **Cards** (render option `cards`, `cad.cards` checks one entry): one
+  shared quad mesh per entry and one item per card, turned toward the eye
+  in `build_frame` (`card_matrix`: about z for "camera-y", fully for
+  "camera"; a fixed normal is built into the mesh). Up to 200 000 cards.
+- **Evidence.** Working render: a box's two texels and a card's opaque
+  texel match the core's shading of those colours within 1 level of 255;
+  the card's transparent texel shows the background exactly. Cards cover
+  the same pixels from the front and the side when they turn, a fixed card
+  edge-on covers none. Tracer: a textured box renders as plain boxes of its
+  texels' colours to 4 digits; the ground seen through a card's hole under
+  a high sun is the open ground within 1.3 % (the closed form within
+  0.02 %), so neither camera nor shadow rays stop at the hole.
+- **Example 14**: a brick wall with a normal map, klinker paving across
+  slabs (world space), a bark trunk (cylinder), a lawn of 3 000 grass tufts
+  and 400 flowers and a tree crown on one card.
+- **Open.** The working render draws the ground's colour, not its texture;
+  textured emission; per-card size or tint variation (cards in one entry
+  share their size; variation means more entries); blended (non-cutout)
+  transparency; a live view in the app draws textures only from bakes (the
+  server does not send the images to the browser's document yet); scripts
+  in the browser sandbox cannot load images.
+
 ### 3D in the browser: 3D2b's viewport and 3D5a's browser side (2026-11-18)
 
 The browser shows parts in both render modes, from the same core code as

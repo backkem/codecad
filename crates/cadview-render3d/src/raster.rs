@@ -52,7 +52,7 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusSt
 const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
 /// Byte size of one item in the storage buffer (two matrices, three vec4s).
-const ITEM_SIZE: usize = 192;
+const ITEM_SIZE: usize = 256;
 /// Byte size of the globals block.
 const GLOBALS_SIZE: usize = 2 * 64 + 6 * 16 + 4 * 16 + 5 * 16;
 /// Byte size of the ambient-occlusion block.
@@ -84,6 +84,7 @@ pub struct RasterRenderer {
     scratch: Option<Scratch>,
     cache: HashMap<usize, CachedMesh>,
     frame_no: u64,
+    textures: Option<crate::texture::GpuTextures>,
 }
 
 struct Scratch {
@@ -162,7 +163,9 @@ impl RasterRenderer {
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("render3d_raster"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("raster.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}\n{}", crate::texture::WGSL, include_str!("raster.wgsl")).into(),
+            ),
         });
         let ao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("render3d_ao"),
@@ -192,6 +195,8 @@ impl RasterRenderer {
                     },
                     count: None,
                 },
+                crate::texture::layout_entries(2, wgpu::ShaderStages::FRAGMENT)[0],
+                crate::texture::layout_entries(2, wgpu::ShaderStages::FRAGMENT)[1],
             ],
         });
         let ao_texture = |binding| wgpu::BindGroupLayoutEntry {
@@ -505,6 +510,7 @@ impl RasterRenderer {
             scratch: None,
             cache: HashMap::new(),
             frame_no: 0,
+            textures: None,
         }
     }
 
@@ -593,6 +599,7 @@ fn pack(frame: &Frame3d<'_>) -> Packed {
         edge_count: 0,
         groups: Vec::with_capacity(members.len()),
     };
+    let layer = crate::texture::layer_size(frame.textures.iter().map(|i| i.as_ref()));
     let mut slot = 0u32;
     for (key, list) in &members {
         let first = slot;
@@ -623,6 +630,10 @@ fn pack(frame: &Frame3d<'_>) -> Packed {
                     None => [0.0; 4],
                 },
             );
+            let c = it.centre;
+            for row in crate::texture::texturing_rows(&mat, [c.x, c.y, c.z], layer) {
+                push_f32(&mut p.items, &row);
+            }
             debug_assert_eq!(p.items.len() - start, ITEM_SIZE);
             let m = it.mesh;
             for [a, b] in &it.edges {
@@ -835,6 +846,12 @@ impl Renderer3d for RasterRenderer {
         let device = gpu.device;
         self.prepare_meshes(device, frame);
         let packed = pack(frame);
+        let textures = crate::texture::GpuTextures::ensure(
+            &mut self.textures,
+            device,
+            gpu.queue,
+            frame.textures,
+        );
         let buffer = |label, contents: &[u8], usage| {
             // Zero-size buffers cannot be bound; keep a minimum.
             let mut data = contents.to_vec();
@@ -865,6 +882,14 @@ impl Renderer3d for RasterRenderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: item_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&textures.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&textures.sampler),
                 },
             ],
         });

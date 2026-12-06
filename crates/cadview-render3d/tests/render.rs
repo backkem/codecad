@@ -3,10 +3,11 @@
 //! SKIPPED and passes when the machine has no GPU adapter.
 
 use cadview_core::scene3d::{
-    build_frame, contrast_ratio, default_section_color, encode_srgb, shapes, srgb_to_linear,
-    working_glow, Background, Camera3d, ClipPlane, EdgeStyle, Frame3d, Ground, LightFrame,
-    Lighting, Material, NamedView, Occlusion, Projection, RenderMesh, Scene3d, SceneItem,
-    DEFAULT_CREASE_DEG, LIGHT_BACKGROUND, VIEWER_BACKGROUND,
+    build_frame, card_mesh, contrast_ratio, default_section_color, encode_srgb, shapes,
+    srgb_to_linear, working_glow, Background, Camera3d, CardFacing, ClipPlane, EdgeStyle, Frame3d,
+    Ground, Image, LightFrame, Lighting, Mapping, Material, NamedView, Occlusion, Projection,
+    RenderMesh, Scene3d, SceneItem, Texturing, DEFAULT_CREASE_DEG, LIGHT_BACKGROUND,
+    VIEWER_BACKGROUND,
 };
 use cadview_core::solid::{Placement, Point3, TriMesh, Vec3};
 use cadview_render3d::raster::RasterRenderer;
@@ -329,6 +330,7 @@ fn cylinder_shows_no_facet_seams() {
             placement: Placement::IDENTITY,
             material: m,
             section: None,
+            facing: None,
         });
         let Some(img) = render("cylinder_shows_no_facet_seams", &s, &opts) else {
             return;
@@ -1028,4 +1030,130 @@ fn contact_sheet_lays_out_tiles() {
         "dark caption bar"
     );
     assert!(text > 10, "caption text drawn");
+}
+
+// ── Image textures ─────────────────────────────────────────────────────
+
+/// A 2 x 1 image: `left` and `right` pixels (RGBA).
+fn two_pixels(left: [u8; 4], right: [u8; 4]) -> Arc<Image> {
+    Arc::new(Image {
+        width: 2,
+        height: 1,
+        rgba: [left, right].concat(),
+    })
+}
+
+/// A box with a colour map shows the map's texels times the core's
+/// shading, the two halves of a two-pixel image where the box projection
+/// puts them; a card whose map is transparent on one side is a hole there.
+#[test]
+fn textures_colour_parts_and_cut_holes_in_the_working_render() {
+    let test = "textures_colour_parts_and_cut_holes_in_the_working_render";
+    let (red, green) = ([220u8, 40, 40], [40u8, 200, 60]);
+    let mut s = Scene3d::default();
+    s.textures = vec![
+        two_pixels(
+            [red[0], red[1], red[2], 255],
+            [green[0], green[1], green[2], 255],
+        ),
+        two_pixels([red[0], red[1], red[2], 255], [0, 0, 0, 0]),
+    ];
+    let boxed = Material {
+        texture: Some(Texturing {
+            map: Some(0),
+            scale: [1.0, 1.0],
+            ..Texturing::default()
+        }),
+        ..Material::from_srgb8(255, 255, 255)
+    };
+    s.add_mesh(&unit_box(), Placement::IDENTITY, boxed);
+    let card = Material {
+        texture: Some(Texturing {
+            map: Some(1),
+            mapping: Mapping::Planar(1),
+            scale: [1.0, 1.0],
+            offset: [0.5, 0.0],
+            ..Texturing::default()
+        }),
+        ..Material::from_srgb8(255, 255, 255)
+    };
+    s.items.push(SceneItem {
+        mesh: Arc::new(card_mesh(1.0, 1.0, -Vec3::Y)),
+        placement: Placement::translation(2.5, 0.0, 0.0),
+        material: card,
+        section: None,
+        facing: None,
+    });
+    s.occlusion = None;
+    s.camera = Camera3d::new(NamedView::Front, Projection::Orthographic);
+    let opts = RenderOptions3d::default();
+    let Some(img) = render(test, &s, &opts) else {
+        return;
+    };
+    let prepared = prepare_scene(&s, &opts);
+    let f = frame_of(&prepared, &opts);
+    let cam = &prepared.camera;
+    let lit = |c: [u8; 3]| Material::from_srgb8(c[0], c[1], c[2]);
+    for (what, p, c) in [
+        ("box, left texel", Point3::new(0.25, 0.0, 0.5), red),
+        ("box, right texel", Point3::new(0.75, 0.0, 0.5), green),
+        ("card, opaque texel", Point3::new(2.25, 0.0, 0.5), red),
+    ] {
+        let got = at(&img, &f, cam, p);
+        let want = f.expected_srgb(p, -Vec3::Y, &lit(c));
+        eprintln!("{what}: {got:?}, reference {want:?}");
+        assert_close(got, want, 3, what);
+    }
+    let hole = at(&img, &f, cam, Point3::new(2.75, 0.0, 0.5));
+    eprintln!("card, transparent texel: {hole:?}");
+    assert_close(hole, LIGHT_BACKGROUND, 2, "the hole shows the background");
+}
+
+/// A card turns toward the eye: from the front and from the side, an
+/// upright card covers about its own width on screen, while a fixed card
+/// seen edge-on all but vanishes.
+#[test]
+fn camera_facing_cards_turn_toward_the_view() {
+    let test = "camera_facing_cards_turn_toward_the_view";
+    let mut cover = Vec::new();
+    for view in [NamedView::Front, NamedView::Right] {
+        for facing in [Some(CardFacing::CameraY), None] {
+            let mut s = flat_lit(Scene3d::default());
+            s.textures = vec![two_pixels([255; 4], [255; 4])];
+            let m = Material {
+                texture: Some(Texturing {
+                    map: Some(0),
+                    mapping: Mapping::Planar(1),
+                    scale: [1.0, 1.0],
+                    offset: [0.5, 0.0],
+                    ..Texturing::default()
+                }),
+                ..Material::from_srgb8(255, 255, 255)
+            };
+            s.items.push(SceneItem {
+                mesh: Arc::new(card_mesh(1.0, 1.0, -Vec3::Y)),
+                placement: Placement::IDENTITY,
+                material: m,
+                section: None,
+                facing,
+            });
+            // A reference box keeps the camera fit the same in all four.
+            s.add_mesh(
+                &shapes::cuboid(Point3::new(-1.0, -1.0, -0.01), Point3::new(1.0, 1.0, 0.0)),
+                Placement::IDENTITY,
+                Material::from_srgb8(0, 0, 0),
+            );
+            s.camera = Camera3d::new(view, Projection::Orthographic);
+            let opts = RenderOptions3d::default();
+            let Some(img) = render(test, &s, &opts) else {
+                return;
+            };
+            let lit = img.rgba.chunks_exact(4).filter(|p| p[0] > 200).count();
+            cover.push(lit);
+        }
+    }
+    eprintln!("covered pixels (front: facing, fixed; right: facing, fixed): {cover:?}");
+    assert!(cover[0] > 1000 && cover[1] > 1000);
+    assert!((cover[2] as f64 - cover[0] as f64).abs() < 0.05 * cover[0] as f64);
+    assert!(cover[3] < cover[2] / 10, "a fixed card edge-on is a sliver");
 }

@@ -153,6 +153,7 @@ async fn run_yrs_sync_with_first_msg(
     // Step 4: Read client's updates
     let client_update = read_message(&mut recv).await?;
     if !client_update.is_empty() {
+        let _held = crate::registry::lock_document(&registry, doc_key).await;
         let mut reg = registry.lock().await;
         let slot = reg.get_mut(doc_key).unwrap();
         slot.sync_doc.apply_update(&client_update)?;
@@ -183,6 +184,7 @@ async fn run_yrs_sync_with_first_msg(
             msg = read_message(&mut recv) => {
                 match msg {
                     Ok(update) if !update.is_empty() => {
+                        let _held = crate::registry::lock_document(&registry, doc_key).await;
                         let mut reg = registry.lock().await;
                         let slot = reg.get_mut(doc_key).unwrap();
                         slot.sync_doc.apply_update(&update)?;
@@ -250,6 +252,14 @@ async fn handle_rpc_call(
 
     // Use doc_id from request if provided, otherwise fall back to default
     let doc_key = req["doc_id"].as_str().unwrap_or(default_doc_key);
+
+    // Methods on the document's content hold it for the call (a script
+    // running on it moves it out of its slot until it ends). Script runs
+    // and the blocking render and bake take it themselves.
+    let _held = match method {
+        "runScript" | "exec" | "loadLibrary" | "render" | "bake3d" => None,
+        _ => Some(crate::registry::lock_document(&registry, doc_key).await),
+    };
 
     match method {
         "save" => {
@@ -333,24 +343,20 @@ async fn handle_rpc_call(
                 Err(e) => format!(r#"{{"error":"pdf write failed: {e}"}}"#),
             }
         }
-        "render" => {
-            let reg = registry.lock().await;
-            let Some(slot) = reg.get(doc_key) else {
-                return format!(r#"{{"error":"document '{}' not loaded"}}"#, doc_key);
-            };
+        // CPU- and GPU-heavy: on a blocking thread, holding only the document.
+        "render" | "bake3d" => {
             let base = std::env::current_dir().unwrap_or_default();
-            match crate::render::render_to_file(&slot.document, &args, &base) {
-                Ok(v) => v.to_string(),
-                Err(e) => format!(r#"{{"error":{}}}"#, serde_json::json!(e)),
-            }
-        }
-        "bake3d" => {
-            let reg = registry.lock().await;
-            let Some(slot) = reg.get(doc_key) else {
-                return format!(r#"{{"error":"document '{}' not loaded"}}"#, doc_key);
-            };
-            let base = std::env::current_dir().unwrap_or_default();
-            match crate::bake::bake_to_file(&slot.document, &args, &base) {
+            let bake = method == "bake3d";
+            let done =
+                crate::registry::with_document_blocking(&registry, doc_key, false, move |doc| {
+                    if bake {
+                        crate::bake::bake_to_file(doc, &args, &base)
+                    } else {
+                        crate::render::render_to_file(doc, &args, &base)
+                    }
+                })
+                .await;
+            match done.and_then(|r| r) {
                 Ok(v) => v.to_string(),
                 Err(e) => format!(r#"{{"error":{}}}"#, serde_json::json!(e)),
             }

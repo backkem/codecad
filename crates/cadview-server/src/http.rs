@@ -98,28 +98,56 @@ async fn bake3d_handler(
             Err(e) => return (StatusCode::BAD_REQUEST, format!("options: {e}")).into_response(),
         },
     };
-    let mut reg = state.registry.lock().await;
     let key = match q.doc {
         Some(k) => k,
-        None => reg
+        None => state
+            .registry
+            .lock()
+            .await
             .list_available()
             .first()
             .map(|d| d.id.clone())
             .unwrap_or_default(),
     };
-    let slot = match reg.get_or_load(&key) {
-        Ok(s) => s,
-        Err(e) => return (StatusCode::NOT_FOUND, format!("{key}: {e}")).into_response(),
+    // Waits for a script running on this document (its result is what a
+    // viewer wants), never on the registry; bakes on a blocking thread.
+    let asked = std::time::Instant::now();
+    let baked = crate::registry::with_document_blocking(&state.registry, &key, true, move |doc| {
+        let waited = asked.elapsed();
+        (waited, crate::bake::bake_bytes(doc, &opts))
+    })
+    .await;
+    let (waited, baked) = match baked {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::NOT_FOUND, e).into_response(),
     };
-    match crate::bake::bake_bytes(&slot.document, &opts) {
-        Ok((bytes, _)) => (
-            [
-                (header::CONTENT_TYPE, "application/octet-stream"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            bytes,
-        )
-            .into_response(),
+    match baked {
+        Ok((bytes, v)) => {
+            let wait_ms = waited.as_secs_f64() * 1000.0;
+            let bake_ms = v["ms"].as_f64().unwrap_or(0.0);
+            tracing::info!(
+                "GET /api/bake3d '{key}': waited {wait_ms:.0} ms for the document, baked in \
+                 {bake_ms:.0} ms ({} parts, {} solids, {} triangles, {} bytes)",
+                v["parts"],
+                v["solids"],
+                v["triangles"],
+                bytes.len()
+            );
+            (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (header::CACHE_CONTROL, "no-store".to_string()),
+                    // How long the request waited for the document (a script
+                    // running on it) and how long the bake took.
+                    (
+                        header::HeaderName::from_static("server-timing"),
+                        format!("wait;dur={wait_ms:.1}, bake;dur={bake_ms:.1}"),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
         Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e).into_response(),
     }
 }

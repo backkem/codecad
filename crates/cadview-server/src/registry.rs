@@ -9,8 +9,10 @@ use cadview_core::sync::SyncDoc;
 use cadview_core::Document;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Mutex, OwnedMutexGuard};
 
 pub struct DocumentSlot {
     pub document: Document,
@@ -36,6 +38,8 @@ pub struct DocumentRegistry {
     slots: HashMap<String, DocumentSlot>,
     store: Box<dyn DocumentStore>,
     next_server_client_id: u64,
+    /// One lock per document key, see [`lock_document`].
+    doc_locks: HashMap<String, Arc<Mutex<()>>>,
 }
 
 impl DocumentRegistry {
@@ -44,7 +48,17 @@ impl DocumentRegistry {
             slots: HashMap::new(),
             store,
             next_server_client_id: 1,
+            doc_locks: HashMap::new(),
         }
+    }
+
+    /// The lock that orders whole operations on one document (see
+    /// [`lock_document`]), made on first use.
+    pub fn doc_lock(&mut self, key: &str) -> Arc<Mutex<()>> {
+        self.doc_locks
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Get a loaded document slot, or load from store on first access.
@@ -168,6 +182,63 @@ impl DocumentRegistry {
             slot.client_count = slot.client_count.saturating_sub(1);
         }
     }
+}
+
+/// Hold one document for a whole operation (a script run, a bake, a sync
+/// update) without holding the registry.
+///
+/// The registry lock guards the map of slots and is only ever held for
+/// short steps. Work on a document's content takes this lock first; while
+/// it is held, its holder may move the document out of its slot (a script
+/// run does, for as long as it runs), so every reader or writer of
+/// `slot.document` takes it too. Requests for other documents, the
+/// document list and the static files never wait on it.
+pub async fn lock_document(
+    registry: &Arc<Mutex<DocumentRegistry>>,
+    key: &str,
+) -> OwnedMutexGuard<()> {
+    let lock = registry.lock().await.doc_lock(key);
+    lock.lock_owned().await
+}
+
+/// Run `f` on a document on a blocking thread (off the async executor),
+/// holding only that document's lock: the document is moved out of its
+/// slot for the time `f` runs and put back after, also when `f` panics.
+/// With `load`, a document not yet loaded is loaded (or created) first.
+pub async fn with_document_blocking<R: Send + 'static>(
+    registry: &Arc<Mutex<DocumentRegistry>>,
+    key: &str,
+    load: bool,
+    f: impl FnOnce(&mut Document) -> R + Send + 'static,
+) -> Result<R, String> {
+    let _held = lock_document(registry, key).await;
+    let mut doc = {
+        let mut reg = registry.lock().await;
+        let slot = if load {
+            reg.get_or_load(key).map_err(|e| format!("{key}: {e}"))?
+        } else {
+            reg.get_mut(key)
+                .ok_or_else(|| format!("document '{key}' not loaded"))?
+        };
+        std::mem::take(&mut slot.document)
+    };
+    let (doc, result) = tokio::task::spawn_blocking(move || {
+        let r = std::panic::catch_unwind(AssertUnwindSafe(|| f(&mut doc)));
+        (doc, r)
+    })
+    .await
+    .map_err(|e| format!("{key}: {e}"))?;
+    if let Some(slot) = registry.lock().await.get_mut(key) {
+        slot.document = doc;
+    }
+    result.map_err(|panic| {
+        let what = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".to_string());
+        format!("internal error: {what}")
+    })
 }
 
 #[cfg(test)]

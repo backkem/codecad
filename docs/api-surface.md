@@ -1215,7 +1215,10 @@ It takes the 3D `cad.render` options (not `size`, `pixelRatio`,
 `backend`, `mode`); `chord` defaults to a quarter pixel at 1280 px.
 `coarser` counts solids the kernel would only mesh at a coarser chord.
 `GET /api/bake3d?doc=<key>[&options=<json>]` (bearer token) returns the
-same bytes.
+same bytes. It waits for a script running on that document (and only
+that: other requests are not held up by a run), bakes off the server's
+async threads, takes meshes the evaluation cache already holds at the
+bake's chord, and reports `Server-Timing: wait;dur=<ms>, bake;dur=<ms>`.
 
 ### Solid parts in the browser
 

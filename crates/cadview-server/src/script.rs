@@ -180,17 +180,22 @@ async fn run_on_document(
     // On a task of its own, so a caller that goes away (an HTTP client
     // disconnecting) cannot drop the run while it holds the document.
     tokio::spawn(async move {
-        // Lock the registry for the whole run: mutations must be exclusive.
-        let mut reg = registry.lock().await;
-        let slot = reg
-            .get_or_load(&doc_key)
-            .map_err(|e| format!("document '{}': {e}", doc_key))?;
-
-        // Begin batch: all mutations produce a single Yrs update.
-        slot.sync_doc.begin_batch(&slot.document);
+        // Hold the document for the whole run (runs on it are exclusive),
+        // and the registry only to move the document out and back in, so
+        // other requests do not wait for the script.
+        let _held = crate::registry::lock_document(&registry, &doc_key).await;
+        let document = {
+            let mut reg = registry.lock().await;
+            let slot = reg
+                .get_or_load(&doc_key)
+                .map_err(|e| format!("document '{}': {e}", doc_key))?;
+            // Begin batch: all mutations produce a single Yrs update.
+            slot.sync_doc.begin_batch(&slot.document);
+            std::mem::take(&mut slot.document)
+        };
 
         let state = RunState {
-            document: std::mem::take(&mut slot.document),
+            document,
             read_base,
             write_base: std::env::current_dir().unwrap_or_default(),
             deadline: Instant::now() + timeout,
@@ -203,7 +208,12 @@ async fn run_on_document(
             .timeout(timeout)
             .run_with(state)
             .await;
+
         // The state always comes back, error or not.
+        let mut reg = registry.lock().await;
+        let slot = reg
+            .get_mut(&doc_key)
+            .ok_or_else(|| format!("document '{}' went away during the run", doc_key))?;
         slot.document = outcome.state.document;
 
         // End batch, broadcast single Yrs update.
@@ -211,6 +221,7 @@ async fn run_on_document(
         if !update.is_empty() {
             let _ = slot.update_tx.send(update);
         }
+        drop(reg);
 
         to_output(outcome.result, outcome.console)
     })
@@ -289,9 +300,20 @@ impl HostCalls<RunState> for CadHost {
 }
 
 /// Run a synchronous handler, turning a panic into an error so the
-/// document stays in the run's state.
+/// document stays in the run's state. A handler can be CPU-heavy (the
+/// kernel evaluating parts, a render, a bake): on the multi-threaded
+/// runtime it runs in `block_in_place`, so the executor moves its other
+/// tasks (HTTP requests, sync streams) to other threads meanwhile.
 fn guarded(f: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
-    std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+    let multi = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let run = || std::panic::catch_unwind(AssertUnwindSafe(f));
+    let result = if multi {
+        tokio::task::block_in_place(run)
+    } else {
+        run()
+    };
+    result.unwrap_or_else(|panic| {
         let what = panic
             .downcast_ref::<&str>()
             .map(|s| s.to_string())
@@ -610,6 +632,48 @@ mod tests {
         assert_eq!(entity_count(&registry).await, 2);
         assert!(!updates.try_recv().unwrap().is_empty());
         assert!(updates.try_recv().is_err(), "one batched update");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_script_holds_its_document_not_the_registry() {
+        let (dir, registry) = registry();
+        let run = {
+            let registry = registry.clone();
+            let base = dir.path().to_path_buf();
+            tokio::spawn(async move {
+                let program = r#"
+                    const until = Date.now() + 1500;
+                    while (Date.now() < until) cad.describe();
+                    cad.addLine([0, 0], [1, 0]);
+                "#;
+                run_script(&SANDBOX, &registry, "doc", program, &base, None).await
+            })
+        };
+        // Until the run holds the document (the first run builds the engine).
+        let lock = registry.lock().await.doc_lock("doc");
+        while lock.try_lock().is_ok() {
+            assert!(!run.is_finished(), "the run ended before it started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!run.is_finished(), "the script is still running");
+        // Other requests get the registry at once.
+        let t = Instant::now();
+        let listed = registry.lock().await.list_available().len();
+        assert!(
+            t.elapsed() < Duration::from_millis(250),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(listed, 0);
+        // Work on the document waits for the run and sees its result.
+        let lines =
+            crate::registry::with_document_blocking(&registry, "doc", false, |d| d.entities.len())
+                .await
+                .unwrap();
+        run.await.unwrap().unwrap();
+        assert_eq!(lines, 1);
+        assert_eq!(entity_count(&registry).await, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -65,6 +65,17 @@ pub const BAKE_PIXELS: u32 = 1280;
 /// twice the bake's chord).
 pub const COARSER_TRIES: u32 = 3;
 
+/// The render options that make a view's look rather than its geometry or
+/// camera: what [`Baked::keep_look_of`] carries from one bake to the next.
+pub const LOOK_KEYS: [&str; 6] = [
+    "materials",
+    "environment",
+    "ground",
+    "lights",
+    "cards",
+    "exposure",
+];
+
 /// What a prebaked scene answers when asked something it does not hold.
 pub const NEEDS_KERNEL: &str = "the prebaked scene does not hold this answer (a new or edited \
      definition, a new placement or a query between parts); it needs the solid kernel, which \
@@ -374,6 +385,60 @@ impl Baked {
     /// A fresh solid environment over the bake's answers (its own cache).
     pub fn env(&self) -> SolidEnv {
         SolidEnv::new(self.evaluator.clone())
+    }
+
+    /// A fresh solid environment over the bake's answers that starts with
+    /// the render meshes `older_env` (an environment over `older`, an
+    /// earlier bake of the same document) made for every solid whose mesh
+    /// is the same in both bakes. Those meshes keep their allocation, so a
+    /// viewer showing the new bake keeps what its renderer prepared for
+    /// them: a re-run that changes a few definitions prepares only those.
+    pub fn env_reusing(&self, older: &Baked, older_env: &SolidEnv) -> SolidEnv {
+        let env = self.env();
+        let (Ok(new), Ok(old)) = (env.get(), older_env.get()) else {
+            return env;
+        };
+        for (key, solid) in &self.evaluator.by_key {
+            let Some(was) = older.evaluator.by_key.get(key) else {
+                continue;
+            };
+            let same = was.0.chord == solid.0.chord
+                && was.0.triangles == solid.0.triangles
+                && was.0.positions == solid.0.positions;
+            if !same {
+                continue;
+            }
+            let meshes = old.cached_render_meshes(key);
+            if !meshes.is_empty() {
+                new.seed(key.clone(), solid.clone(), meshes, old.cached_lods(key));
+            }
+        }
+        env
+    }
+
+    /// Keep the look of `older`, an earlier bake of the same document that
+    /// this one replaces: each of [`LOOK_KEYS`] this bake's options do not
+    /// set (a server's bake made with no options sets none) is taken from
+    /// `older`'s, with the images those options name.
+    pub fn keep_look_of(&mut self, older: &Baked) {
+        let Some(o) = self.options.as_object_mut() else {
+            return;
+        };
+        let mut kept = serde_json::Map::new();
+        for k in LOOK_KEYS {
+            if o.contains_key(k) {
+                continue;
+            }
+            if let Some(v) = older.options.get(k) {
+                o.insert(k.to_string(), v.clone());
+                kept.insert(k.to_string(), v.clone());
+            }
+        }
+        for name in super::scene::texture_names(&Value::Object(kept)) {
+            if let Some(img) = older.images.get(&name) {
+                self.images.entry(name).or_insert_with(|| img.clone());
+            }
+        }
     }
 
     /// A document holding the bake's parts and definitions, with
@@ -688,5 +753,68 @@ mod tests {
         // An image the options name must be loaded.
         let e = bake(&assembly(), &opts).unwrap_err();
         assert!(e.contains("not loaded"), "{e}");
+    }
+
+    #[test]
+    fn a_bake_from_cached_meshes_is_the_same_bytes() {
+        let d = assembly();
+        // The second bake takes its meshes from the evaluation cache.
+        let (a, _) = bake(&d, &json!({})).unwrap();
+        let (b, _) = bake(&d, &json!({})).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_new_bake_keeps_the_meshes_of_unchanged_solids() {
+        let mut d = assembly();
+        let (bytes, _) = bake(&d, &json!({})).unwrap();
+        let old = Baked::from_bytes(&bytes).unwrap();
+        let old_env = old.env();
+        let mut viewer = old.document();
+        viewer.solids = old_env.clone();
+        let before = crate::solid::scene::parts_scene(&viewer, &old.options, (64, 64)).unwrap();
+
+        // A re-run that makes the plates thicker (both share a definition)
+        // and leaves the pins alone.
+        let plate = d.parts[0].def;
+        if let Some(Feature::Extrude { distance, .. }) =
+            d.part_defs.get_mut(&plate).unwrap().features.first_mut()
+        {
+            *distance += 1.0;
+        }
+        let (bytes, _) = bake(&d, &json!({})).unwrap();
+        let new = Baked::from_bytes(&bytes).unwrap();
+        let mut viewer = new.document();
+        viewer.solids = new.env_reusing(&old, &old_env);
+        let after = crate::solid::scene::parts_scene(&viewer, &new.options, (64, 64)).unwrap();
+        assert_eq!(before.scene.items.len(), d.parts.len());
+        for (i, p) in d.parts.iter().enumerate() {
+            let same = Arc::ptr_eq(&before.scene.items[i].mesh, &after.scene.items[i].mesh);
+            assert_eq!(same, p.def != plate, "part {i}");
+        }
+    }
+
+    #[test]
+    fn a_new_bake_keeps_the_look_it_does_not_set() {
+        let mut d = assembly();
+        let png = crate::solid::scene::tests::png_bytes(3, 2, [10, 200, 30, 128]);
+        d.add_image("tex/grass.png", &png).unwrap();
+        let look = json!({
+            "materials": {"default": {"map": "tex/grass.png"}},
+            "environment": "sky",
+            "lights": [{"type": "point", "at": [0, 0, 100]}],
+            "view": "top",
+        });
+        let (bytes, _) = bake(&d, &look).unwrap();
+        let old = Baked::from_bytes(&bytes).unwrap();
+        let (bytes, _) = bake(&d, &json!({"environment": null})).unwrap();
+        let mut new = Baked::from_bytes(&bytes).unwrap();
+        new.keep_look_of(&old);
+        assert_eq!(new.options["materials"], look["materials"]);
+        assert_eq!(new.options["lights"], look["lights"]);
+        // What the new bake sets stays, null included; the camera is not look.
+        assert!(new.options["environment"].is_null());
+        assert!(new.options.get("view").is_none());
+        assert_eq!(new.images.keys().collect::<Vec<_>>(), ["tex/grass.png"]);
     }
 }

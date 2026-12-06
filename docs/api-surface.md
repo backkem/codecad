@@ -1259,6 +1259,13 @@ materials too), `colours: true` brings the remembered options back; the
 app's 3D toolbar has the same Colour/Grey switch. `stats` reports
 `colours: {on, available}`.
 
+A bake loaded into a session that already holds one (the app fetching
+the server's bake again after a script ran) replaces its geometry, not
+its look: the `materials`, `environment`, `ground`, `lights`, `cards` and
+`exposure` the new bake does not set are kept from the one it replaces,
+with their images. Solids whose meshes are the same in both keep their
+prepared meshes, so the view uploads only what changed.
+
 Where the 3D view gets geometry, in order: the page's kernel when loaded;
 a bake the session holds; in the app with a server, the server's bake of
 the document (fetched again when its parts change). Presentation mode

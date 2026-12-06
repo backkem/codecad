@@ -126,6 +126,9 @@ function View3d({ sessionId, baked }: { sessionId: string; baked: boolean }) {
   );
   const [stats, setStats] = useState<View3dStats | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  // The last fetch of the server's bake failed (cleared by the next one
+  // that works; the view and its toolbar stay).
+  const [bakeError, setBakeError] = useState<string | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -146,15 +149,20 @@ function View3d({ sessionId, baked }: { sessionId: string; baked: boolean }) {
       }
       fetching = true;
       try {
+        const t0 = performance.now();
+        // No options: the session lays the look the view shows (materials,
+        // environment, ground, lights, cards) over the new geometry.
         const bytes = await cad.api.fetchBake(sessionId);
         if (stopped) return;
+        const t1 = performance.now();
         cad.sessions.loadBake(sessionId, bytes, false);
         bakedPartsSig = partsSig();
+        setBakeError(null);
         console.log(
-          `[CodeCAD] 3D: prebaked scene from the server, ${bytes.byteLength} bytes`,
+          `[CodeCAD] 3D: prebaked scene from the server, ${bytes.byteLength} bytes in ${Math.round(t1 - t0)} ms, loaded in ${Math.round(performance.now() - t1)} ms`,
         );
       } catch (e) {
-        setMessage(`${e}`);
+        setBakeError(`${e}`);
       } finally {
         fetching = false;
       }
@@ -219,7 +227,7 @@ function View3d({ sessionId, baked }: { sessionId: string; baked: boolean }) {
 
   // The colour look as the view reports it (read again after a click).
   const colours = stats?.colours ?? { on: false, available: false };
-  const error = message ?? stats?.error ?? null;
+  const error = message ?? bakeError ?? stats?.error ?? null;
   return (
     <>
       <canvas ref={canvasRef} key="3d" className="view3d-canvas" />

@@ -166,19 +166,26 @@ impl DocumentSession {
         bytes: &[u8],
         adopt: bool,
     ) -> Result<(usize, usize), String> {
-        let baked = cadview_core::solid::baked::Baked::from_bytes(bytes)?;
+        let mut baked = cadview_core::solid::baked::Baked::from_bytes(bytes)?;
         let (solids, triangles) = baked.solids();
         if adopt {
             self.doc.part_defs = baked.defs.clone();
             self.doc.parts = baked.parts.clone();
             self.doc_rev += 1;
         }
-        let rev = self.bake.as_ref().map_or(0, |b| b.rev) + 1;
-        self.bake = Some(SessionBake {
-            env: baked.env(),
-            baked,
-            rev,
-        });
+        let (env, rev) = match &self.bake {
+            Some(old) => {
+                // New geometry for the same document (the app after a
+                // re-run): keep the look the view showed, and the meshes
+                // (and what the GPU prepared for them) of unchanged solids.
+                if !adopt {
+                    baked.keep_look_of(&old.baked);
+                }
+                (baked.env_reusing(&old.baked, &old.env), old.rev + 1)
+            }
+            None => (baked.env(), 1),
+        };
+        self.bake = Some(SessionBake { env, baked, rev });
         self.render_dirty = true;
         Ok((solids, triangles))
     }

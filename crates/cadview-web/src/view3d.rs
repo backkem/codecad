@@ -484,6 +484,11 @@ impl View3d {
                 d.parts = session.doc.parts.clone();
             }
             d.solids = b.env.clone();
+            // The bake's textures and cards, and any the document holds.
+            d.images = b.baked.images.clone();
+            for (k, v) in &session.doc.images {
+                d.images.entry(k.clone()).or_insert_with(|| v.clone());
+            }
             doc_with_bake = d;
             (&doc_with_bake, b.baked.options.clone())
         } else if session.doc.parts.is_empty() {

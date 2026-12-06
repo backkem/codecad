@@ -568,6 +568,59 @@ impl Solids {
         Ok(l)
     }
 
+    /// The render meshes cached for the solid with content key `key` (as
+    /// [`content_key`] gives it), by chord (f64 bits).
+    pub fn cached_render_meshes(&self, key: &[u8]) -> Vec<(u64, Arc<RenderMesh>)> {
+        self.lock().entries.get(key).map_or_else(Vec::new, |e| {
+            e.meshes
+                .iter()
+                .filter_map(|(bits, m)| m.as_ref().ok().map(|m| (*bits, m.clone())))
+                .collect()
+        })
+    }
+
+    /// The automatic levels of detail cached for the solid with content key
+    /// `key`, by chord (f64 bits).
+    pub fn cached_lods(&self, key: &[u8]) -> Vec<(u64, Option<Arc<crate::lod::MeshLods>>)> {
+        self.lock().entries.get(key).map_or_else(Vec::new, |e| {
+            e.lods.iter().map(|(b, l)| (*b, l.clone())).collect()
+        })
+    }
+
+    /// Start the cache entry for content key `key` with its solid and
+    /// render meshes and their levels of detail already made (by chord, f64
+    /// bits), so a shell that replaces its evaluator keeps the meshes (and
+    /// whatever a renderer prepared for them) of solids that did not change.
+    /// The caller vouches that `meshes` and `lods` are `solid`'s. An entry
+    /// already cached is kept.
+    pub fn seed(
+        &self,
+        key: Vec<u8>,
+        solid: Arc<dyn Solid>,
+        meshes: Vec<(u64, Arc<RenderMesh>)>,
+        lods: Vec<(u64, Option<Arc<crate::lod::MeshLods>>)>,
+    ) {
+        let mut c = self.lock();
+        if c.entries.contains_key(&key) || c.entries.len() >= CACHE_ENTRIES {
+            return;
+        }
+        c.tick += 1;
+        let used = c.tick;
+        c.entries.insert(
+            key,
+            Entry {
+                solid: Ok(solid),
+                mass: None,
+                local_box: None,
+                meshes: meshes.into_iter().map(|(b, m)| (b, Ok(m))).collect(),
+                trimeshes: HashMap::new(),
+                lods: lods.into_iter().collect(),
+                topology: None,
+                used,
+            },
+        );
+    }
+
     /// The triangle mesh of `def` at `chord` in its own frame (cached per
     /// chord), in double precision: what a numeric oracle casts rays at.
     pub fn trimesh(

@@ -114,16 +114,12 @@ await run.render([
   {
     as: "iso",
     view: "iso-sw",
-    ground: { color: "#5f7f45" },
+    // The working render draws the ground's colour, the presentation
+    // render its material (the lawn image).
+    ground: { color: "#5f7f45", material: lawnGround },
     materials: mat.option(materials),
     cards,
-    present: {
-      materials,
-      camera,
-      environment: "sky",
-      ground: { material: lawnGround },
-      cards,
-    },
+    present: { materials, camera, environment: "sky" },
   },
 ]);
 

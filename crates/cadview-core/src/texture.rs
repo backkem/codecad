@@ -55,6 +55,24 @@ impl Image {
         [p[0], p[1], p[2], p[3]].map(|c| c as f64 / 255.0)
     }
 
+    /// The mean colour, linear light (sRGB decoded per pixel), weighted
+    /// by alpha; white for a fully transparent image.
+    pub fn mean_linear(&self) -> [f64; 3] {
+        let lut: Vec<f64> = (0..=255u8).map(crate::scene3d::srgb_to_linear).collect();
+        let (mut sum, mut w) = ([0.0f64; 3], 0.0);
+        for p in self.rgba.as_chunks::<4>().0 {
+            let a = p[3] as f64 / 255.0;
+            for k in 0..3 {
+                sum[k] += a * lut[p[k] as usize];
+            }
+            w += a;
+        }
+        if w <= 0.0 {
+            return [1.0; 3];
+        }
+        sum.map(|s| s / w)
+    }
+
     /// Whether any pixel is less than fully opaque.
     pub fn has_alpha(&self) -> bool {
         self.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255)

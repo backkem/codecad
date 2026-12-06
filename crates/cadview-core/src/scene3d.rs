@@ -2734,7 +2734,15 @@ pub fn build_frame(scene: &Scene3d, width: u32, height: u32) -> Frame3d<'_> {
                 half_size: GROUND_EXTENT * reach + (b.max.z - b.min.z),
                 fade: (GROUND_FADE.0 * reach, GROUND_FADE.1 * reach),
                 color: match g.material {
-                    Some(m) => m.base_color.map(|v| v.clamp(0.0, 1.0)),
+                    // A colour map: its mean colour stands in for it.
+                    Some(m) => {
+                        let mean = m
+                            .texture
+                            .and_then(|t| t.map)
+                            .and_then(|i| scene.textures.get(i as usize))
+                            .map_or([1.0; 3], |img| img.mean_linear());
+                        std::array::from_fn(|k| (m.base_color[k] * mean[k]).clamp(0.0, 1.0))
+                    }
                     None => g.color.map_or(background, |c| c.map(srgb_to_linear)),
                 },
                 material: g.material.map(|m| {
@@ -4020,5 +4028,39 @@ mod tests {
         assert!((300.0..800.0).contains(&dusk), "{dusk}");
         let night = level(Environment::night());
         assert!((0.05..0.5).contains(&night), "{night}");
+    }
+
+    #[test]
+    fn a_textured_ground_shows_its_maps_mean_in_the_working_render() {
+        let mut s = Scene3d::default();
+        s.add_mesh(
+            &shapes::cuboid(Point3::ORIGIN, Point3::new(1.0, 1.0, 1.0)),
+            Placement::IDENTITY,
+            Material::default(),
+        );
+        // Half black, half white (and a transparent pixel that counts not).
+        s.textures = vec![Arc::new(Image {
+            width: 3,
+            height: 1,
+            rgba: vec![0, 0, 0, 255, 255, 255, 255, 255, 9, 9, 9, 0],
+        })];
+        s.ground = Some(Ground {
+            height: None,
+            color: None,
+            material: Some(Material {
+                base_color: [0.5, 1.0, 1.0],
+                texture: Some(Texturing {
+                    map: Some(0),
+                    ..Texturing::default()
+                }),
+                ..Material::default()
+            }),
+        });
+        let f = build_frame(&s, 64, 64);
+        let c = f.ground.unwrap().color;
+        assert!(
+            (c[0] - 0.25).abs() < 1e-12 && (c[1] - 0.5).abs() < 1e-12,
+            "{c:?}"
+        );
     }
 }

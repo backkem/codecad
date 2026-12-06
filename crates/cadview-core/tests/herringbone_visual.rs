@@ -34,7 +34,8 @@ fn herringbone_svg() {
     };
 
     // Call the EXACT same function the renderer uses
-    let shapes = generate_dwg_hatch_fill(&boundary, &pattern, 0.0, 1.0, false);
+    let shapes = generate_dwg_hatch_fill(&boundary, &pattern, 0.0, 1.0, false)
+        .expect("hatch within the segment limit");
 
     // Dump as SVG
     let mut svg = String::new();

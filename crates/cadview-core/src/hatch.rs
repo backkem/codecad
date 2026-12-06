@@ -41,36 +41,146 @@ pub(crate) fn generate_hatch_lines(boundary: &[Point], angle: f64, spacing: f64)
     shapes
 }
 
-/// Generate hatch fill from DWG hatch pattern data.
+/// Most line segments the pattern fill of one hatch boundary may
+/// produce. AutoCAD's own limit for the same thing (the MaxHatch
+/// setting) defaults to 100 000. Every count in a pattern fill comes from
+/// values in the file (spacing, dash lengths, boundary size), so without
+/// a limit a pattern that is small for its boundary asks for as many
+/// segments as those values say: hundreds of millions, gigabytes.
+pub const MAX_HATCH_SEGMENTS: usize = 100_000;
+
+/// A hatch pattern fill that would exceed [`MAX_HATCH_SEGMENTS`].
+/// `estimated` is the segment count the pattern asks for (infinite or NaN
+/// for non-finite input).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HatchTooDense {
+    pub estimated: f64,
+}
+
+impl std::fmt::Display for HatchTooDense {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "hatch pattern too dense: about {:.3e} segments, limit {}",
+            self.estimated, MAX_HATCH_SEGMENTS
+        )
+    }
+}
+
+impl std::error::Error for HatchTooDense {}
+
+/// Upper estimate of the segments [`generate_dwg_hatch_fill`] produces,
+/// computed from the pattern and the boundary alone, before anything is
+/// generated. Per line family: rows across the boundary times drawn
+/// dashes along it. Concave boundaries can split a row into several
+/// spans; the generator counts as it goes and stops at the limit too.
+pub fn estimate_dwg_hatch_segments(
+    boundary: &[Point],
+    pattern: &acadrust::entities::HatchPattern,
+    is_double: bool,
+) -> f64 {
+    if boundary.len() < 3 {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for pat_line in &pattern.lines {
+        let (off_x, off_y) = (pat_line.offset.x, pat_line.offset.y);
+        let (sin_a, cos_a) = pat_line.angle.sin_cos();
+        let spacing = (-off_x * sin_a + off_y * cos_a).abs();
+        // The same families the generator skips.
+        if off_x.hypot(off_y) < 1e-6 || spacing < 1e-6 {
+            continue;
+        }
+        let (across, along) = extents(boundary, cos_a, sin_a);
+        let rows = across / spacing + 2.0;
+        let per_row = if pat_line.dash_lengths.is_empty() {
+            1.0
+        } else {
+            let pattern_len: f64 = pat_line.dash_lengths.iter().map(|d| d.abs()).sum();
+            if pattern_len < 1e-6 {
+                continue;
+            }
+            let drawn = pat_line.dash_lengths.iter().filter(|d| **d >= 0.0).count() as f64;
+            (along / pattern_len + 1.0) * drawn
+        };
+        total += rows * per_row;
+    }
+    if is_double {
+        if let Some(first) = pattern.lines.first() {
+            let spacing = first.offset.y.abs();
+            if spacing > 1e-6 {
+                let (sin_a, cos_a) = (first.angle + PI / 2.0).sin_cos();
+                total += extents(boundary, cos_a, sin_a).0 / spacing + 2.0;
+            }
+        }
+    }
+    total
+}
+
+/// Width of the boundary across and along direction (cos_a, sin_a).
+/// Non-finite coordinates give a non-finite result.
+fn extents(boundary: &[Point], cos_a: f64, sin_a: f64) -> (f64, f64) {
+    let (mut a0, mut a1, mut b0, mut b1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for p in boundary {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return (f64::INFINITY, f64::INFINITY);
+        }
+        let across = -p.x * sin_a + p.y * cos_a;
+        let along = p.x * cos_a + p.y * sin_a;
+        a0 = a0.min(across);
+        a1 = a1.max(across);
+        b0 = b0.min(along);
+        b1 = b1.max(along);
+    }
+    (a1 - a0, b1 - b0)
+}
+
+/// Generate fill lines for a DWG hatch pattern clipped to a boundary polygon.
 ///
 /// Each HatchPatternLine defines a family of parallel lines:
 /// - `angle`: direction of the lines (radians)
 /// - `base_point`: origin for the line family
-/// - `offset.x`: along-line shift between consecutive rows (stagger)
-/// - `offset.y`: perpendicular spacing between rows
+/// - `offset`: step from one row to the next (spacing plus stagger)
 /// - `dash_lengths`: dash pattern (positive=draw, negative=gap, empty=solid)
 ///
-/// Generate fill lines for a DWG hatch pattern clipped to a boundary polygon.
+/// A HATCH stores its pattern lines RESOLVED: the angle, base point,
+/// offset and dash lengths already include the hatch's pattern angle and
+/// pattern scale, which are kept only to describe how the lines were
+/// made. Applying the scale again shrinks the pattern by the scale a
+/// second time (a pattern at scale 0.01 came out 100 times denser in each
+/// direction). `pattern_scale` sizes only the dot drawn for a zero-length
+/// dash.
 ///
-/// The DWG binary format stores RESOLVED per-line values:
-///   - line angles already include pattern_angle (pre-baked by AutoCAD)
-///   - offsets are in world/OCS space (pre-rotated by line angle)
-///   - dashes and offsets are NOT scaled by pattern_scale (we apply it here)
+/// Fails, before generating anything, when the fill would exceed
+/// [`MAX_HATCH_SEGMENTS`] (see [`estimate_dwg_hatch_segments`]).
 pub fn generate_dwg_hatch_fill(
     boundary: &[Point],
     pattern: &acadrust::entities::HatchPattern,
-    _pattern_angle: f64, // already baked into per-line angles by AutoCAD
-    pattern_scale: f64,
+    _pattern_angle: f64, // already baked into the per-line values
+    pattern_scale: f64,  // already baked into the per-line values
     is_double: bool,
-) -> Vec<Shape> {
+) -> Result<Vec<Shape>, HatchTooDense> {
     if boundary.len() < 3 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let scale = if pattern_scale > 0.0 {
-        pattern_scale
-    } else {
-        1.0
-    };
+    let estimated = estimate_dwg_hatch_segments(boundary, pattern, is_double);
+    if estimated.is_nan() || estimated > MAX_HATCH_SEGMENTS as f64 {
+        return Err(HatchTooDense { estimated });
+    }
+    // Hard limit while generating, for what the estimate cannot see
+    // (rows split by a concave boundary, floating-point stalls in the
+    // dash walk): segments pushed plus dash steps walked.
+    let too_dense = Err(HatchTooDense {
+        estimated: f64::INFINITY,
+    });
+    let mut work = 0usize;
+    let max_work = 4 * MAX_HATCH_SEGMENTS;
+    let dot_len = 0.5
+        * if pattern_scale > 0.0 {
+            pattern_scale
+        } else {
+            1.0
+        };
     let (bx0, by0, bx1, by1) = geo::bounds_of(boundary);
     let diag = ((bx1 - bx0).powi(2) + (by1 - by0).powi(2)).sqrt();
 
@@ -79,10 +189,8 @@ pub fn generate_dwg_hatch_fill(
     for pat_line in &pattern.lines {
         let angle = pat_line.angle;
 
-        // Offsets are in world/OCS space (pre-rotated by AutoCAD).
-        // Apply pattern_scale but use directly as the row step vector.
-        let off_x = pat_line.offset.x * scale;
-        let off_y = pat_line.offset.y * scale;
+        let off_x = pat_line.offset.x;
+        let off_y = pat_line.offset.y;
         let off_len = (off_x * off_x + off_y * off_y).sqrt();
         if off_len < 1e-6 {
             continue;
@@ -95,7 +203,7 @@ pub fn generate_dwg_hatch_fill(
         if signed_spacing.abs() < 1e-6 {
             continue;
         }
-        let base = Point::new(pat_line.base_point.x * scale, pat_line.base_point.y * scale);
+        let base = Point::new(pat_line.base_point.x, pat_line.base_point.y);
 
         // Direction along the line and perpendicular
         let dir = Point::new(cos_a, sin_a);
@@ -120,6 +228,10 @@ pub fn generate_dwg_hatch_fill(
         let has_dashes = !pat_line.dash_lengths.is_empty();
 
         for row in row_start..=row_end {
+            work += 1;
+            if work > max_work {
+                return too_dense;
+            }
             // Step by the FULL offset vector for each row.
             // This naturally handles both spacing and stagger.
             let row_base = Point::new(base.x + row as f64 * off_x, base.y + row as f64 * off_y);
@@ -133,6 +245,7 @@ pub fn generate_dwg_hatch_fill(
 
             if !has_dashes {
                 // Solid lines
+                work += clipped.len();
                 for (ca, cb) in clipped {
                     shapes.push(Shape::Line(Line::new(ca, cb)));
                 }
@@ -154,8 +267,7 @@ pub fn generate_dwg_hatch_fill(
                     let t_start = (ca.x - row_base.x) * dir.x + (ca.y - row_base.y) * dir.y;
 
                     // Total dash pattern length
-                    let pattern_len: f64 =
-                        pat_line.dash_lengths.iter().map(|d| d.abs() * scale).sum();
+                    let pattern_len: f64 = pat_line.dash_lengths.iter().map(|d| d.abs()).sum();
                     if pattern_len < 1e-6 {
                         continue;
                     }
@@ -168,11 +280,15 @@ pub fn generate_dwg_hatch_fill(
                     let mut pat_pos = phase; // position within pattern
 
                     while pos < seg_len {
+                        work += 1;
+                        if work > max_work {
+                            return too_dense;
+                        }
                         // Find current dash element
                         let mut acc = 0.0;
                         let mut dash_idx = 0;
                         for (i, d) in pat_line.dash_lengths.iter().enumerate() {
-                            let dl = d.abs() * scale;
+                            let dl = d.abs();
                             if acc + dl > pat_pos {
                                 dash_idx = i;
                                 break;
@@ -187,14 +303,14 @@ pub fn generate_dwg_hatch_fill(
                         }
 
                         let dash_val = pat_line.dash_lengths[dash_idx];
-                        let dash_len = dash_val.abs() * scale;
+                        let dash_len = dash_val.abs();
                         let remaining_in_dash = dash_len - (pat_pos - acc);
                         let remaining_in_seg = seg_len - pos;
                         let step = remaining_in_dash.min(remaining_in_seg);
 
                         if dash_val >= 0.0 {
                             // Pen down: draw (0.0 = dot, treated as tiny segment)
-                            let draw_len = if dash_val == 0.0 { 0.5 * scale } else { step };
+                            let draw_len = if dash_val == 0.0 { dot_len } else { step };
                             let draw_len = draw_len.min(remaining_in_seg);
                             let sx = ca.x + pos * ux;
                             let sy = ca.y + pos * uy;
@@ -220,14 +336,17 @@ pub fn generate_dwg_hatch_fill(
 
     if is_double && !pattern.lines.is_empty() {
         let base_angle = pattern.lines[0].angle;
-        let spacing = pattern.lines[0].offset.y.abs() * scale;
+        let spacing = pattern.lines[0].offset.y.abs();
         if spacing > 1e-6 {
             let fill = generate_hatch_lines(boundary, base_angle + PI / 2.0, spacing);
             shapes.extend(fill);
         }
     }
 
-    shapes
+    if shapes.len() > MAX_HATCH_SEGMENTS {
+        return too_dense;
+    }
+    Ok(shapes)
 }
 
 pub(crate) fn clip_line_to_polygon(p0: Point, p1: Point, polygon: &[Point]) -> Vec<(Point, Point)> {
@@ -374,5 +493,123 @@ pub(crate) fn entity_endpoints(shape: &Shape) -> Vec<Point> {
             result
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{HatchPattern, HatchPatternLine};
+    use acadrust::types::Vector2;
+
+    fn rect(w: f64, h: f64) -> Vec<Point> {
+        vec![
+            Point::new(0.0, 0.0),
+            Point::new(w, 0.0),
+            Point::new(w, h),
+            Point::new(0.0, h),
+        ]
+    }
+
+    fn pattern(offset: (f64, f64), dashes: Vec<f64>) -> HatchPattern {
+        HatchPattern {
+            name: "T".to_string(),
+            description: String::new(),
+            lines: vec![HatchPatternLine {
+                angle: 0.0,
+                base_point: Vector2::new(0.0, 0.0),
+                offset: Vector2::new(offset.0, offset.1),
+                dash_lengths: dashes,
+            }],
+        }
+    }
+
+    /// A pattern tiny for its boundary: 60 x 30 units filled with rows
+    /// 0.005 apart and dashes 0.003 long asks for over 10^8 segments. It
+    /// must fail before generating, not allocate them.
+    #[test]
+    fn too_dense_pattern_fails_before_generating() {
+        let pat = pattern((0.005, 0.005), vec![0.001, -0.002]);
+        let boundary = rect(60.0, 30.0);
+        let estimate = estimate_dwg_hatch_segments(&boundary, &pat, false);
+        assert!(estimate > 1e8, "estimate {estimate}");
+        let started = std::time::Instant::now();
+        let err = generate_dwg_hatch_fill(&boundary, &pat, 0.0, 0.01, false).unwrap_err();
+        assert!(err.estimated > MAX_HATCH_SEGMENTS as f64);
+        assert!(started.elapsed().as_secs_f64() < 1.0);
+    }
+
+    /// Solid rows too dense, and a row index past i64 range.
+    #[test]
+    fn too_many_rows_fail() {
+        let boundary = rect(1e6, 1e6);
+        let pat = pattern((0.0, 1e-3), vec![]);
+        assert!(generate_dwg_hatch_fill(&boundary, &pat, 0.0, 1.0, false).is_err());
+        let far = rect(1e300, 1e300);
+        let pat = pattern((0.0, 1e-5), vec![]);
+        assert!(generate_dwg_hatch_fill(&far, &pat, 0.0, 1.0, false).is_err());
+    }
+
+    #[test]
+    fn non_finite_boundary_fails() {
+        let mut boundary = rect(10.0, 10.0);
+        boundary[2] = Point::new(f64::NAN, 10.0);
+        let pat = pattern((0.0, 1.0), vec![]);
+        assert!(generate_dwg_hatch_fill(&boundary, &pat, 0.0, 1.0, false).is_err());
+        boundary[2] = Point::new(f64::INFINITY, 10.0);
+        assert!(generate_dwg_hatch_fill(&boundary, &pat, 0.0, 1.0, false).is_err());
+    }
+
+    /// The stored pattern lines already include the pattern scale. Rows 1
+    /// apart over a 10 x 10 square (half a row off its edges) give 10 rows
+    /// whatever the hatch's pattern_scale says; scaling again by 0.01 would
+    /// ask for 1000.
+    #[test]
+    fn pattern_scale_is_not_applied_twice() {
+        let boundary = rect(10.0, 10.0);
+        let mut pat = pattern((0.0, 1.0), vec![]);
+        pat.lines[0].base_point = Vector2::new(0.0, 0.5);
+        for scale in [0.01, 1.0, 50.0] {
+            let shapes = generate_dwg_hatch_fill(&boundary, &pat, 0.0, scale, false).unwrap();
+            assert_eq!(shapes.len(), 10, "scale {scale}");
+        }
+        // Dashes too: 1 drawn, 1 gap along 10 units gives 5 dashes per row.
+        pat.lines[0].dash_lengths = vec![1.0, -1.0];
+        let shapes = generate_dwg_hatch_fill(&boundary, &pat, 0.0, 0.01, false).unwrap();
+        assert_eq!(shapes.len(), 10 * 5);
+        for s in &shapes {
+            let Shape::Line(l) = s else {
+                panic!("not a line")
+            };
+            assert!((l.length() - 1.0).abs() < 1e-9);
+        }
+    }
+
+    /// On a convex boundary (one span per row) the estimate is an upper
+    /// bound.
+    #[test]
+    fn estimate_bounds_what_is_generated() {
+        let boundary = vec![
+            Point::new(0.0, 0.0),
+            Point::new(40.0, 0.0),
+            Point::new(45.0, 20.0),
+            Point::new(20.0, 35.0),
+            Point::new(-5.0, 20.0),
+        ];
+        let mut pat = pattern((0.3, 0.7), vec![0.8, -0.4, 0.0, -0.4]);
+        pat.lines.push(HatchPatternLine {
+            angle: 1.0,
+            base_point: Vector2::new(3.0, 1.0),
+            offset: Vector2::new(-0.5, 0.9),
+            dash_lengths: vec![],
+        });
+        let estimate = estimate_dwg_hatch_segments(&boundary, &pat, true);
+        let shapes = generate_dwg_hatch_fill(&boundary, &pat, 0.0, 1.0, true).unwrap();
+        assert!(!shapes.is_empty());
+        assert!(
+            shapes.len() as f64 <= estimate,
+            "{} > {estimate}",
+            shapes.len()
+        );
     }
 }

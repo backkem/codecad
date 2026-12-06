@@ -1526,13 +1526,26 @@ pub(crate) fn build_document(cad: acadrust::CadDocument) -> Result<Document> {
                         if pw < 10.0 || ph < 10.0 {
                             continue;
                         }
-                        let fill_shapes = generate_dwg_hatch_fill(
+                        // A fill too dense to generate is left out (the
+                        // rest of the drawing still loads), as AutoCAD does
+                        // past its own MaxHatch limit.
+                        let fill_shapes = match generate_dwg_hatch_fill(
                             poly,
                             &hatch.pattern,
                             hatch.pattern_angle,
                             hatch.pattern_scale,
                             hatch.is_double,
-                        );
+                        ) {
+                            Ok(shapes) => shapes,
+                            Err(err) => {
+                                eprintln!(
+                                    "HATCH {:#x} ({}): pattern fill skipped: {err}",
+                                    hatch.common.handle.value(),
+                                    hatch.pattern.name,
+                                );
+                                Vec::new()
+                            }
+                        };
                         for shape in fill_shapes {
                             raw_entities.push(RawEntity {
                                 owner: hatch.common.owner_handle,

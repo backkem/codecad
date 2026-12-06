@@ -1138,7 +1138,8 @@ mod fill_tests {
                 },
             ],
         };
-        let shapes = generate_dwg_hatch_fill(&boundary, &pattern, 0.0, 1.0, false);
+        let shapes = generate_dwg_hatch_fill(&boundary, &pattern, 0.0, 1.0, false)
+            .expect("hatch within the segment limit");
 
         let mut horiz = 0;
         let mut vert = 0;
@@ -1184,7 +1185,8 @@ mod fill_tests {
                 },
             ],
         };
-        let shapes = generate_dwg_hatch_fill(&boundary, &pattern, 0.0, 1.0, false);
+        let shapes = generate_dwg_hatch_fill(&boundary, &pattern, 0.0, 1.0, false)
+            .expect("hatch within the segment limit");
 
         let mut short = 0;
         let mut long = 0;
@@ -1233,7 +1235,8 @@ mod fill_tests {
             Point::new(3000.0, 3000.0),
             Point::new(0.0, 3000.0),
         ];
-        let near_shapes = generate_dwg_hatch_fill(&near_boundary, &pattern, 0.0, 1.0, false);
+        let near_shapes = generate_dwg_hatch_fill(&near_boundary, &pattern, 0.0, 1.0, false)
+            .expect("hatch within the segment limit");
         let (near_45, near_135) = count_families(&near_shapes);
 
         let far_boundary = vec![
@@ -1242,7 +1245,8 @@ mod fill_tests {
             Point::new(22000.0, 3000.0),
             Point::new(19000.0, 3000.0),
         ];
-        let far_shapes = generate_dwg_hatch_fill(&far_boundary, &pattern, 0.0, 1.0, false);
+        let far_shapes = generate_dwg_hatch_fill(&far_boundary, &pattern, 0.0, 1.0, false)
+            .expect("hatch within the segment limit");
         let (far_45, far_135) = count_families(&far_shapes);
 
         assert!(near_45 > 0, "near boundary should have 45deg lines");
@@ -1291,7 +1295,8 @@ mod fill_tests {
                 dash_lengths: vec![],
             }],
         };
-        let shapes = generate_dwg_hatch_fill(&boundary, &pat, 0.0, 1.0, false);
+        let shapes = generate_dwg_hatch_fill(&boundary, &pat, 0.0, 1.0, false)
+            .expect("hatch within the segment limit");
         assert!(
             shapes.len() > 0,
             "135deg family should produce lines, got 0"

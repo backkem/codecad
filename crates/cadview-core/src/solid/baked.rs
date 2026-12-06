@@ -166,18 +166,19 @@ pub fn bake(doc: &Document, options: &Value) -> Result<(Vec<u8>, BakeReport), St
                 .map_err(|e| format!("{}: {e}", who(p)))?;
             // The kernel's own mesh, not the render mesh (whose vertices
             // are split at creases): the viewer derives the render mesh
-            // with the same code.
-            let solid = solids
+            // with the same code. From the evaluation cache, so baking an
+            // unchanged definition again does not tessellate it again.
+            solids
                 .solid(&doc.part_defs, def)
                 .map_err(|e| format!("{}: {e}", who(p)))?;
             let mut used = chord;
-            let mut tri = solid.tessellate(used);
+            let mut tri = solids.trimesh(&doc.part_defs, def, used);
             for _ in 0..COARSER_TRIES {
                 if tri.is_ok() {
                     break;
                 }
                 used *= 2.0;
-                tri = solid.tessellate(used);
+                tri = solids.trimesh(&doc.part_defs, def, used);
             }
             let tri = tri.map_err(|e| format!("{}: {e}", who(p)))?;
             coarser += usize::from(used != chord);
@@ -195,7 +196,7 @@ pub fn bake(doc: &Document, options: &Value) -> Result<(Vec<u8>, BakeReport), St
                         .iter()
                         .map(|q| [q.x as f32, q.y as f32, q.z as f32])
                         .collect(),
-                    triangles: tri.triangles,
+                    triangles: tri.triangles.clone(),
                 },
             );
             order.push(key.clone());

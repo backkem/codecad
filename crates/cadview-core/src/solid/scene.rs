@@ -366,14 +366,20 @@ fn environment(v: &Value) -> Result<Environment, String> {
     let preset = |name: &str| match name {
         "studio" => Ok(Environment::studio()),
         "sky" => Ok(Environment::sky()),
+        "dusk" => Ok(Environment::dusk()),
+        "night" => Ok(Environment::night()),
         other => Err(format!(
-            "environment is \"studio\", \"sky\" or an object, got '{other}'"
+            "environment is \"studio\", \"sky\", \"dusk\", \"night\" or an object, got '{other}'"
         )),
     };
     let obj = match v {
         Value::String(s) => return preset(s),
         Value::Object(_) => v,
-        _ => return Err("environment is \"studio\", \"sky\" or an object".into()),
+        _ => {
+            return Err(
+                "environment is \"studio\", \"sky\", \"dusk\", \"night\" or an object".into(),
+            )
+        }
     };
     let mut env = match obj.get("preset").and_then(Value::as_str) {
         None => Environment::studio(),
@@ -536,6 +542,152 @@ fn portals_option(o: &Value) -> Result<Vec<crate::scene3d::Portal>, String> {
         .collect()
 }
 
+/// The `lights` render option: up to [`crate::scene3d::MAX_LIGHTS`] lights
+/// `{kind: "point" | "spot" | "string", color?, power, radius?, ...}`, with
+/// `position` (point, spot), `direction`, `angle`, `blend` (spot), and
+/// `path`, `spacing`, `sag?`, `powerPerBulb` (string). Colours are sRGB,
+/// powers lumens, lengths mm (see [`crate::scene3d::Light`]).
+fn lights_option(o: &Value) -> Result<Vec<crate::scene3d::Light>, String> {
+    use crate::scene3d::{Light, LightShape, DEFAULT_BULB_RADIUS, MAX_LIGHTS};
+    let list = match o.get("lights") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err("lights is a list of {kind, ...}".into()),
+    };
+    if list.len() > MAX_LIGHTS {
+        return Err(format!(
+            "at most {MAX_LIGHTS} lights (a string counts as one)"
+        ));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for (i, l) in list.iter().enumerate() {
+        let what = format!("lights[{i}]");
+        if !l.is_object() {
+            return Err(format!("{what} is {{kind, ...}}"));
+        }
+        let kind = l.get("kind").and_then(Value::as_str).unwrap_or("point");
+        let known: &[&str] = match kind {
+            "point" => &["kind", "position", "color", "power", "radius"],
+            "spot" => &[
+                "kind",
+                "position",
+                "color",
+                "power",
+                "radius",
+                "direction",
+                "angle",
+                "blend",
+            ],
+            "string" => &[
+                "kind",
+                "path",
+                "spacing",
+                "sag",
+                "color",
+                "powerPerBulb",
+                "radius",
+            ],
+            other => {
+                return Err(format!(
+                    "{what}.kind is \"point\", \"spot\" or \"string\", got '{other}'"
+                ))
+            }
+        };
+        if let Some(k) = l
+            .as_object()
+            .expect("checked")
+            .keys()
+            .find(|k| !known.contains(&k.as_str()))
+        {
+            let hint = if kind == "string" && k == "power" {
+                " (a string's power is powerPerBulb)"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "{what}: unknown key '{k}' for a {kind} light{hint}"
+            ));
+        }
+        let color = match l.get("color").filter(|c| !c.is_null()) {
+            Some(c) => linear(rgb(c, &format!("{what}.color"))?),
+            None => [1.0; 3],
+        };
+        let power_key = if kind == "string" {
+            "powerPerBulb"
+        } else {
+            "power"
+        };
+        let power = num(l, power_key, &what, 0.0, 1e9)?
+            .ok_or_else(|| format!("{what}.{power_key} (lumens) is required"))?;
+        let default_radius = if kind == "string" {
+            DEFAULT_BULB_RADIUS
+        } else {
+            10.0
+        };
+        let radius = num(l, "radius", &what, 0.0, 1e6)?.unwrap_or(default_radius);
+        let position = || {
+            p3(
+                l.get("position").unwrap_or(&Value::Null),
+                &format!("{what}.position"),
+            )
+        };
+        let shape = match kind {
+            "point" => LightShape::Point {
+                position: position()?,
+            },
+            "spot" => {
+                let direction = match l.get("direction").filter(|d| !d.is_null()) {
+                    Some(d) => {
+                        let p = p3(d, &format!("{what}.direction"))?;
+                        Vec3::new(p.x, p.y, p.z)
+                    }
+                    None => Vec3::new(0.0, 0.0, -1.0),
+                };
+                if direction.normalized().is_none() {
+                    return Err(format!("{what}.direction must be a non-zero vector"));
+                }
+                LightShape::Spot {
+                    position: position()?,
+                    direction,
+                    angle_deg: num(l, "angle", &what, 0.1, 179.9)?.unwrap_or(60.0),
+                    blend: num(l, "blend", &what, 0.0, 1.0)?.unwrap_or(0.15),
+                }
+            }
+            _ => {
+                let path = l
+                    .get("path")
+                    .and_then(Value::as_array)
+                    .filter(|a| a.len() >= 2)
+                    .ok_or_else(|| format!("{what}.path is a list of two or more [x, y, z]"))?
+                    .iter()
+                    .enumerate()
+                    .map(|(k, p)| p3(p, &format!("{what}.path[{k}]")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                LightShape::String {
+                    path,
+                    spacing: num(l, "spacing", &what, 1e-3, 1e9)?
+                        .ok_or_else(|| format!("{what}.spacing (mm) is required"))?,
+                    sag: num(l, "sag", &what, -1e9, 1e9)?.unwrap_or(0.0),
+                }
+            }
+        };
+        out.push(Light {
+            shape,
+            color,
+            power,
+            radius,
+        });
+    }
+    // The bulbs' limit, checked here so the script hears of it.
+    let mut bulbs = 0;
+    for (i, l) in out.iter().enumerate() {
+        let f =
+            crate::scene3d::FrameLight::of(l, bulbs).map_err(|e| format!("lights[{i}]: {e}"))?;
+        bulbs += f.centers.len();
+    }
+    Ok(out)
+}
+
 /// Builds the scene `cad.render` draws for the document's parts, for an
 /// image of `pixels` (width, height in device pixels).
 pub fn parts_scene(doc: &Document, o: &Value, pixels: (u32, u32)) -> Result<PartsScene, String> {
@@ -641,6 +793,7 @@ pub fn parts_scene(doc: &Document, o: &Value, pixels: (u32, u32)) -> Result<Part
             None => Camera3d::new(view_of(o)?, projection),
         },
         portals: portals_option(o)?,
+        lights: lights_option(o)?,
         ..Scene3d::default()
     };
     // Number the colour groups in document order first (see color_of).
@@ -945,8 +1098,16 @@ mod tests {
                 .sweep
         );
         assert!(environment(&json!({"sweep": 1})).is_err());
+        // Dusk and night are presets too, in lux.
+        assert_eq!(environment(&json!("night")).unwrap(), Environment::night());
+        assert_eq!(
+            environment(&json!({"preset": "dusk", "intensity": 0.5}))
+                .unwrap()
+                .intensity,
+            0.5
+        );
         for bad in [
-            json!("night"),
+            json!("noon"),
             json!(3),
             json!({"sun": {"angle": 0}}),
             json!({"sun": {"direction": [0, 0, 0]}}),
@@ -955,5 +1116,68 @@ mod tests {
         ] {
             assert!(environment(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn lights_option_reads_points_spots_and_strings() {
+        use crate::scene3d::{LightShape, DEFAULT_BULB_RADIUS};
+        assert!(lights_option(&json!({})).unwrap().is_empty());
+        let l = lights_option(&json!({"lights": [
+            {"kind": "point", "position": [0, 0, 2000], "power": 400, "color": "#ffffff"},
+            {"kind": "spot", "position": [0, 0, 3000], "power": 300, "angle": 40,
+             "blend": 0.3, "direction": [0, 1, -1], "radius": 15},
+            {"kind": "string", "path": [[0, 0, 2500], [4000, 0, 2500]], "spacing": 250,
+             "sag": 150, "powerPerBulb": 8, "color": [255, 180, 110]}
+        ]}))
+        .unwrap();
+        assert_eq!(l.len(), 3);
+        assert_eq!(
+            (l[0].power, l[0].radius, l[0].color),
+            (400.0, 10.0, [1.0; 3])
+        );
+        match &l[1].shape {
+            LightShape::Spot {
+                angle_deg,
+                blend,
+                direction,
+                ..
+            } => assert_eq!((*angle_deg, *blend, direction.y), (40.0, 0.3, 1.0)),
+            s => panic!("{s:?}"),
+        }
+        assert_eq!(l[1].radius, 15.0);
+        match &l[2].shape {
+            LightShape::String { path, spacing, sag } => {
+                assert_eq!((path.len(), *spacing, *sag), (2, 250.0, 150.0))
+            }
+            s => panic!("{s:?}"),
+        }
+        assert_eq!((l[2].power, l[2].radius), (8.0, DEFAULT_BULB_RADIUS));
+        // A spot points down unless told.
+        let down = lights_option(&json!({"lights": [
+            {"kind": "spot", "position": [0, 0, 1], "power": 1}
+        ]}))
+        .unwrap();
+        assert!(matches!(down[0].shape, LightShape::Spot { direction, .. } if direction.z == -1.0));
+        for bad in [
+            json!({"lights": {}}),
+            json!({"lights": [{"kind": "point", "position": [0, 0, 0]}]}),
+            json!({"lights": [{"kind": "point", "power": 10}]}),
+            json!({"lights": [{"kind": "lamp", "position": [0, 0, 0], "power": 1}]}),
+            json!({"lights": [{"kind": "point", "position": [0, 0, 0], "power": -1}]}),
+            json!({"lights": [{"kind": "point", "position": [0, 0, 0], "power": 1, "angle": 3}]}),
+            json!({"lights": [{"kind": "spot", "position": [0, 0, 0], "power": 1, "direction": [0, 0, 0]}]}),
+            json!({"lights": [{"kind": "string", "path": [[0, 0, 0], [1, 0, 0]], "spacing": 1, "power": 3}]}),
+            json!({"lights": [{"kind": "string", "path": [[0, 0, 0]], "spacing": 1, "powerPerBulb": 3}]}),
+            json!({"lights": [{"kind": "string", "path": [[0, 0, 0], [1, 0, 0]], "powerPerBulb": 3}]}),
+            // 20 km at 1 mm: past the bulbs' limit.
+            json!({"lights": [{"kind": "string", "path": [[0, 0, 0], [2.0e7, 0, 0]], "spacing": 1, "powerPerBulb": 3}]}),
+        ] {
+            assert!(lights_option(&bad).is_err(), "{bad}");
+        }
+        let e = lights_option(&json!({"lights": [
+            {"kind": "string", "path": [[0, 0, 0], [1, 0, 0]], "spacing": 1, "power": 3}
+        ]}))
+        .unwrap_err();
+        assert!(e.contains("powerPerBulb"), "{e}");
     }
 }

@@ -6,8 +6,8 @@
 
 use cadview_core::scene3d::{
     build_frame, pattern_albedo, shapes, srgb_to_linear, Background, Bands, Brushed, Camera3d,
-    Environment, Ground, LightFrame, Lighting, Material, NamedView, Pattern, PatternAxis,
-    Projection, Scene3d, Sun,
+    Environment, Ground, Light, LightFrame, LightShape, Lighting, Material, NamedView, Pattern,
+    PatternAxis, Projection, Scene3d, Sun,
 };
 use cadview_core::solid::{Placement, Point3, TriMesh, Vec3};
 use cadview_render3d::trace::{PathTracer, TraceSettings};
@@ -1998,4 +1998,547 @@ fn haze_softens_the_horizon() {
         (b0 - a0) / a0 * 100.0
     );
     assert!((below - above).abs() <= 0.08 * above);
+}
+
+// ── Lights ────────────────────────────────────────────────────────────
+
+/// Exact Fresnel reflectance of a dielectric (as `trace.wgsl`).
+fn fresnel(c: f64, eta: f64) -> f64 {
+    let s2 = eta * eta * (1.0 - c * c);
+    if s2 >= 1.0 {
+        return 1.0;
+    }
+    let ct = (1.0 - s2).sqrt();
+    let rs = (eta * c - ct) / (eta * c + ct);
+    let rp = (c - eta * ct) / (c + eta * ct);
+    0.5 * (rs * rs + rp * rp)
+}
+
+/// A grey Lambert plate (z = 0, 4 m square) seen from straight above,
+/// orthographic, 4 mm per pixel over x from -100 to 700 mm and y from -200
+/// to 200 mm, in a dark environment, with `lights`.
+fn lit_plate(lights: Vec<Light>) -> (Scene3d, u32, u32) {
+    let mut s = lit_by(Environment::uniform([0.0; 3]));
+    s.add_mesh(
+        &shapes::cuboid(
+            Point3::new(-2000.0, -2000.0, -1.0),
+            Point3::new(2000.0, 2000.0, 0.0),
+        ),
+        Placement::IDENTITY,
+        lambert(0.5),
+    );
+    s.lights = lights;
+    s.camera = Camera3d::new(NamedView::Top, Projection::Orthographic);
+    s.camera.target = Point3::new(300.0, 0.0, 0.0);
+    s.camera.distance = 200.0 / (s.camera.fov_y * 0.5).tan();
+    (s, 200, 100)
+}
+
+/// The plate's radiance around (x, y) averaged over 9 x 9 pixels, and the
+/// closed form there: albedo 0.5 over pi times the lights' irradiance
+/// ([`FrameLight::irradiance_unshadowed`]) at the pixel centres.
+fn plate_vs_closed_form(
+    s: &Scene3d,
+    r: &Radiance3d,
+    (w, h): (u32, u32),
+    x: f64,
+    y: f64,
+) -> (f64, f64) {
+    let f = build_frame(s, w, h);
+    let at = |p: Point3| s.camera.project(p, w, h, f.near_far).unwrap();
+    let (x0, y0, _) = at(Point3::new(x, y, 0.0));
+    let bx = at(Point3::new(x + 1.0, y, 0.0)).0 - x0;
+    let by = at(Point3::new(x, y + 1.0, 0.0)).1 - y0;
+    let (px, py) = (x0 as u32, y0 as u32);
+    let (mut sum, mut want) = (0.0, 0.0);
+    for dy in 0..9 {
+        for dx in 0..9 {
+            let (c, row) = (px + dx - 4, py + dy - 4);
+            sum += lin_mean(&r.pixels[(row * w + c) as usize]);
+            let wx = x + (c as f64 + 0.5 - x0) / bx;
+            let wy = y + (row as f64 + 0.5 - y0) / by;
+            let p = Point3::new(wx, wy, 0.0);
+            let e: f64 = f
+                .lights
+                .iter()
+                .map(|l| {
+                    let e = l.irradiance_unshadowed(p, Vec3::Z);
+                    (e[0] + e[1] + e[2]) / 3.0
+                })
+                .sum();
+            want += 0.5 / PI * e;
+        }
+    }
+    (sum / 81.0, want / 81.0)
+}
+
+/// Options for [`lit_plate`]: its camera as placed.
+fn plate_opts(w: u32, h: u32, spp: u32) -> RenderOptions3d {
+    RenderOptions3d {
+        fit: false,
+        ..opts(w, h, spp)
+    }
+}
+
+fn point_light(at: Point3, power: f64, radius: f64) -> Light {
+    Light {
+        shape: LightShape::Point { position: at },
+        color: [1.0; 3],
+        power,
+        radius,
+    }
+}
+
+#[test]
+fn a_point_light_lights_a_plate_by_the_inverse_square_law() {
+    // A point (radius 0: sampled toward its centre) and a ball (radius 40
+    // mm: sampled over its cone, weighted against the BSDF), the same
+    // closed form: a uniform sphere lights a surface it is fully above as
+    // its centre would.
+    for radius in [0.0, 40.0] {
+        let test =
+            format!("a_point_light_lights_a_plate_by_the_inverse_square_law (radius {radius})");
+        let (s, w, h) = lit_plate(vec![point_light(
+            Point3::new(0.0, 0.0, 500.0),
+            1000.0,
+            radius,
+        )]);
+        let Some(r) = radiance(&test, &s, &plate_opts(w, h, 256)) else {
+            return;
+        };
+        for x in [100.0, 250.0, 400.0, 600.0] {
+            let (got, want) = plate_vs_closed_form(&s, &r, (w, h), x, 0.0);
+            eprintln!(
+                "  plate at {x} mm: {got:.6}, closed form {want:.6} ({:+.2} %)",
+                (got - want) / want * 100.0
+            );
+            assert!((got - want).abs() <= 0.02 * want, "radius {radius} at {x}");
+        }
+    }
+}
+
+#[test]
+fn a_spot_lights_its_cone_and_nothing_outside_it() {
+    let test = "a_spot_lights_its_cone_and_nothing_outside_it";
+    // 60 degrees, the outer 15 % of the half-angle fading: full inside 286
+    // mm of the axis on the plate, nothing past 346 mm.
+    let spot = Light {
+        shape: LightShape::Spot {
+            position: Point3::new(0.0, 0.0, 600.0),
+            direction: Vec3::new(0.0, 0.0, -1.0),
+            angle_deg: 60.0,
+            blend: 0.15,
+        },
+        color: [1.0, 0.8, 0.6],
+        power: 500.0,
+        radius: 20.0,
+    };
+    let (s, w, h) = lit_plate(vec![spot]);
+    let Some(r) = radiance(test, &s, &plate_opts(w, h, 256)) else {
+        return;
+    };
+    for x in [60.0, 200.0, 320.0] {
+        let (got, want) = plate_vs_closed_form(&s, &r, (w, h), x, 0.0);
+        eprintln!(
+            "  plate at {x} mm: {got:.6}, closed form {want:.6} ({:+.2} %)",
+            (got - want) / want * 100.0
+        );
+        assert!((got - want).abs() <= 0.03 * want, "at {x}");
+    }
+    let (inside, _) = plate_vs_closed_form(&s, &r, (w, h), 60.0, 0.0);
+    let (outside, want) = plate_vs_closed_form(&s, &r, (w, h), 550.0, 0.0);
+    eprintln!("  outside the cone: {outside:.3e} (closed form {want})");
+    assert_eq!(want, 0.0);
+    assert!(outside <= 1e-4 * inside);
+    // The power is what leaves the light: the flux the plate receives
+    // (closed form, all of it lands on the plate) is the spot's power.
+    let f = build_frame(&s, w, h);
+    let l = &f.lights[0];
+    let (n, step) = (400, 2.0);
+    let mut flux = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            let p = Point3::new(
+                (i as f64 - n as f64 / 2.0 + 0.5) * step,
+                (j as f64 - n as f64 / 2.0 + 0.5) * step,
+                0.0,
+            );
+            let e = l.irradiance_unshadowed(p, Vec3::Z);
+            flux += (0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2]) * step * step;
+        }
+    }
+    let lumens = flux / (cadview_core::scene3d::LUX * 1e6);
+    eprintln!("  flux on the plate: {lumens:.1} lm of 500");
+    assert!((lumens - 500.0).abs() < 0.01 * 500.0);
+}
+
+#[test]
+fn a_string_of_bulbs_lights_as_the_sum_of_its_bulbs() {
+    let test = "a_string_of_bulbs_lights_as_the_sum_of_its_bulbs";
+    let string = Light {
+        shape: LightShape::String {
+            path: vec![
+                Point3::new(-400.0, -250.0, 350.0),
+                Point3::new(900.0, -250.0, 350.0),
+                Point3::new(900.0, 250.0, 350.0),
+            ],
+            spacing: 100.0,
+            sag: 60.0,
+        },
+        color: [1.0, 0.7, 0.4],
+        power: 40.0,
+        radius: 6.0,
+    };
+    let (s, w, h) = lit_plate(vec![string]);
+    let f = build_frame(&s, w, h);
+    assert_eq!(
+        f.lights[0].centers.len(),
+        19,
+        "13 m + 5 m at 100 mm, from the start"
+    );
+    drop(f);
+    let Some(r) = radiance(test, &s, &plate_opts(w, h, 256)) else {
+        return;
+    };
+    for (x, y) in [(0.0, 0.0), (300.0, 100.0), (600.0, -100.0)] {
+        let (got, want) = plate_vs_closed_form(&s, &r, (w, h), x, y);
+        eprintln!(
+            "  plate at ({x}, {y}) mm: {got:.6}, closed form {want:.6} ({:+.2} %)",
+            (got - want) / want * 100.0
+        );
+        assert!((got - want).abs() <= 0.02 * want, "at ({x}, {y})");
+    }
+}
+
+#[test]
+fn an_emitting_part_is_sampled_directly() {
+    // The sphere light of `a_sphere_light_lights_a_plate_by_the_closed_form`
+    // at 256 samples instead of 16384: next-event estimation of the
+    // emitting part's triangles.
+    let test = "an_emitting_part_is_sampled_directly";
+    let (rho, l, rad, h) = (0.5, 4.0, 20.0, 60.0);
+    let mut s = lit_by(Environment::uniform([0.0; 3]));
+    s.add_mesh(
+        &shapes::cuboid(
+            Point3::new(-200.0, -200.0, -1.0),
+            Point3::new(200.0, 200.0, 0.0),
+        ),
+        Placement::IDENTITY,
+        lambert(rho),
+    );
+    s.add_mesh(
+        &shapes::sphere(rad, 96, 192),
+        Placement::translation(0.0, 0.0, h),
+        Material {
+            emission: [l; 3],
+            ..lambert(0.0)
+        },
+    );
+    s.camera = Camera3d::new(NamedView::Top, Projection::Orthographic);
+    s.camera.target = Point3::new(60.0, 0.0, 0.0);
+    s.camera.distance = 50.0 / (s.camera.fov_y * 0.5).tan();
+    let (w, hh) = (200u32, 100u32);
+    let mut o = opts(w, hh, 256);
+    o.fit = false;
+    let Some(r) = radiance(test, &s, &o) else {
+        return;
+    };
+    let f = build_frame(&s, w, hh);
+    let at = |p: Point3| s.camera.project(p, w, hh, f.near_far).unwrap();
+    for x in [30.0f64, 50.0, 80.0, 110.0] {
+        let (x0, y0, _) = at(Point3::new(x, 0.0, 0.0));
+        let bx = at(Point3::new(x + 1.0, 0.0, 0.0)).0 - x0;
+        let by = at(Point3::new(x, 1.0, 0.0)).1 - y0;
+        let (px, py) = (x0 as u32, y0 as u32);
+        let (mut sum, mut want) = (0.0, 0.0);
+        for dy in 0..9 {
+            for dx in 0..9 {
+                let (c, row) = (px + dx - 4, py + dy - 4);
+                sum += lin_mean(&r.pixels[(row * w + c) as usize]);
+                let wx = x + (c as f64 + 0.5 - x0) / bx;
+                let wy = (row as f64 + 0.5 - y0) / by;
+                let d = (wx * wx + wy * wy + h * h).sqrt();
+                want += rho * l * rad * rad * h / d.powi(3);
+            }
+        }
+        let (got, want) = (sum / 81.0, want / 81.0);
+        eprintln!(
+            "  plate at {x} mm: {got:.5}, closed form {want:.5} ({:+.2} %)",
+            (got - want) / want * 100.0
+        );
+        assert!((got - want).abs() <= 0.025 * want, "at {x}");
+    }
+}
+
+#[test]
+fn a_lantern_lights_only_through_its_glazed_face() {
+    // A box lantern (200 x 200 x 300 mm, walls 10 mm, dark inside) hung
+    // 400 mm over the plate, glazed on its +x face with tinted glass, a
+    // point light (radius 10 mm) inside. The housing casts shadow: only the
+    // floor the glazing faces is lit, at the closed form times what the
+    // glass lets through (two crossings, `1 - F` each, the tint once).
+    let test = "a_lantern_lights_only_through_its_glazed_face";
+    let (lo, hi) = (
+        Point3::new(-100.0, -100.0, 400.0),
+        Point3::new(100.0, 100.0, 700.0),
+    );
+    let t = 10.0;
+    let housing = Material {
+        base_color: [0.04; 3],
+        roughness: 1.0,
+        ior: 1.0,
+        ..Material::default()
+    };
+    let tint = [1.0, 0.85, 0.6];
+    let glass = Material {
+        base_color: tint,
+        transmission: 1.0,
+        roughness: 0.0,
+        ior: 1.5,
+        ..Material::default()
+    };
+    let light = point_light(Point3::new(0.0, 0.0, 550.0), 400.0, 10.0);
+    let (mut s, w, h) = lit_plate(vec![light]);
+    s.camera.target = Point3::new(0.0, 0.0, 0.0);
+    s.camera.distance = 1000.0 / (s.camera.fov_y * 0.5).tan();
+    let cub = |a: [f64; 3], b: [f64; 3]| {
+        shapes::cuboid(Point3::new(a[0], a[1], a[2]), Point3::new(b[0], b[1], b[2]))
+    };
+    for m in [
+        cub([lo.x, lo.y, lo.z], [lo.x + t, hi.y, hi.z]), // -x wall
+        cub([lo.x, lo.y, lo.z], [hi.x, lo.y + t, hi.z]), // -y wall
+        cub([lo.x, hi.y - t, lo.z], [hi.x, hi.y, hi.z]), // +y wall
+        cub([lo.x, lo.y, lo.z], [hi.x, hi.y, lo.z + t]), // bottom
+        cub([lo.x, lo.y, hi.z - t], [hi.x, hi.y, hi.z]), // top
+    ] {
+        s.add_mesh(&m, Placement::IDENTITY, housing);
+    }
+    s.add_mesh(
+        &cub([hi.x - 6.0, lo.y + t, lo.z + t], [hi.x, hi.y - t, hi.z - t]),
+        Placement::IDENTITY,
+        glass,
+    );
+    let (w, h) = (w * 2, h * 4);
+    let mut o = opts(w, h, 512);
+    o.fit = false;
+    let Some(r) = radiance(test, &s, &o) else {
+        return;
+    };
+    // In front of the glazing (+x), and on the three walled sides.
+    let (lit, open) = plate_vs_closed_form(&s, &r, (w, h), 700.0, 0.0);
+    let c = Point3::new(0.0, 0.0, 550.0);
+    let d = (Point3::new(700.0, 0.0, 0.0) - c).normalized().unwrap();
+    let pass = (1.0 - fresnel(d.x, 1.0 / 1.5)).powi(2) * (tint[0] + tint[1] + tint[2]) / 3.0;
+    let want = open * pass;
+    eprintln!(
+        "  through the glazing: {lit:.3e}, closed form {want:.3e} ({:+.2} %; open air {open:.3e})",
+        (lit - want) / want * 100.0
+    );
+    assert!((lit - want).abs() <= 0.05 * want);
+    for (x, y) in [(-700.0, 0.0), (0.0, 700.0), (0.0, -700.0), (0.0, 0.0)] {
+        let (dark, open) = plate_vs_closed_form(&s, &r, (w, h), x, y);
+        eprintln!("  behind the housing at ({x}, {y}): {dark:.3e} (open air {open:.3e})");
+        assert!(dark < 0.02 * lit, "({x}, {y}) is lit");
+    }
+}
+
+#[test]
+fn renders_with_lights_are_deterministic() {
+    let test = "renders_with_lights_are_deterministic";
+    let mut s = Scene3d {
+        ground: Some(Ground::default()),
+        environment: Environment::night(),
+        exposure: 11.0,
+        ..Scene3d::default()
+    };
+    s.add_mesh(
+        &shapes::block_with_pocket(40.0, 20.0, 20.0, 12.0),
+        Placement::IDENTITY,
+        Material::from_srgb8(180, 150, 110),
+    );
+    s.add_mesh(
+        &shapes::sphere(4.0, 12, 24),
+        Placement::translation(30.0, 0.0, 30.0),
+        Material {
+            emission: [0.02, 0.015, 0.01],
+            ..Material::default()
+        },
+    );
+    s.lights = vec![
+        point_light(Point3::new(-30.0, 10.0, 40.0), 5.0, 2.0),
+        Light {
+            shape: LightShape::String {
+                path: vec![
+                    Point3::new(-40.0, -20.0, 35.0),
+                    Point3::new(40.0, -20.0, 35.0),
+                ],
+                spacing: 8.0,
+                sag: 6.0,
+            },
+            color: [1.0, 0.75, 0.45],
+            power: 0.3,
+            radius: 1.0,
+        },
+    ];
+    let o = opts(240, 160, 32);
+    let Some(a) = image(test, &s, &o) else {
+        return;
+    };
+    let b = image(test, &s, &o).unwrap();
+    keep("lights-deterministic", &a);
+    assert_eq!(a.rgba, b.rgba, "same seed, same bytes");
+}
+
+#[test]
+fn a_light_and_an_emitting_ball_of_the_same_radiance_agree_on_gloss() {
+    // A light's sphere (radius 40 mm, 2000 lm) and an emitting part of the
+    // same size and radiance (intensity over pi r^2) light a glossy plate:
+    // two estimators with different weighting, one answer. The plate's
+    // highlight is found mostly by BSDF sampling, its broad lobe by light
+    // sampling.
+    let test = "a_light_and_an_emitting_ball_of_the_same_radiance_agree_on_gloss";
+    let (r_ball, at) = (40.0, Point3::new(150.0, 0.0, 250.0));
+    let gloss = Material {
+        base_color: [0.6, 0.6, 0.6],
+        metallic: 1.0,
+        roughness: 0.3,
+        ..Material::default()
+    };
+    let build = |as_light: bool| {
+        let (mut s, w, h) = lit_plate(Vec::new());
+        s.items.clear();
+        s.add_mesh(
+            &shapes::cuboid(
+                Point3::new(-2000.0, -2000.0, -1.0),
+                Point3::new(2000.0, 2000.0, 0.0),
+            ),
+            Placement::IDENTITY,
+            gloss,
+        );
+        // Looking down at 45 degrees, so the highlight is in view.
+        s.camera = Camera3d::placed(
+            Point3::new(900.0, 0.0, 700.0),
+            Point3::new(250.0, 0.0, 0.0),
+            Projection::Perspective,
+            40f64.to_radians(),
+            Vec3::Z,
+        )
+        .unwrap();
+        let light = point_light(at, 2000.0, r_ball);
+        if as_light {
+            s.lights = vec![light];
+        } else {
+            let f = cadview_core::scene3d::FrameLight::of(&light, 0).unwrap();
+            let l = f.intensity.map(|i| i / (PI * r_ball * r_ball));
+            s.add_mesh(
+                &shapes::sphere(r_ball, 64, 128),
+                Placement::translation(at.x, at.y, at.z),
+                Material {
+                    emission: l,
+                    ..lambert(0.0)
+                },
+            );
+        }
+        (s, w, h)
+    };
+    let (a, w, h) = build(true);
+    let Some(ra) = radiance(test, &a, &plate_opts(w, h, 1024)) else {
+        return;
+    };
+    let (b, _, _) = build(false);
+    let rb = radiance(test, &b, &plate_opts(w, h, 1024)).unwrap();
+    // The plate only: where neither sees the ball itself.
+    let f = build_frame(&a, w, h);
+    let (bx, by, _) = a.camera.project(at, w, h, f.near_far).unwrap();
+    let off_ball = |x: u32, y: u32| (x as f64 - bx).hypot(y as f64 - by) > 14.0;
+    let (ma, n) = mean_where(&ra, off_ball);
+    let (mb, _) = mean_where(&rb, off_ball);
+    eprintln!(
+        "  plate mean over {n} pixels: light {ma:.4e}, emitting ball {mb:.4e} ({:+.2} %)",
+        (ma - mb) / mb * 100.0
+    );
+    assert!((ma - mb).abs() <= 0.02 * mb);
+    // The brightest region, the highlight, agrees too.
+    let peak = |r: &Radiance3d| {
+        let mut v: Vec<f64> = (0..r.height)
+            .flat_map(|y| (0..r.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| off_ball(x, y))
+            .map(|(x, y)| lin_mean(&r.pixels[(y * r.width + x) as usize]))
+            .collect();
+        v.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        v[..200].iter().sum::<f64>() / 200.0
+    };
+    let (pa, pb) = (peak(&ra), peak(&rb));
+    eprintln!(
+        "  highlight (200 brightest): light {pa:.4e}, ball {pb:.4e} ({:+.2} %)",
+        (pa - pb) / pb * 100.0
+    );
+    assert!((pa - pb).abs() <= 0.05 * pb);
+}
+
+#[test]
+fn the_denoiser_keeps_bulbs_seen_against_the_night_sky_sharp() {
+    // Bulbs a pixel or two wide in front of a black sky: the light the
+    // camera sees directly is kept out of the filter, so nothing spreads
+    // into the sky around them (it did, as a haze of specks, when it was
+    // filtered with the rest).
+    let test = "the_denoiser_keeps_bulbs_seen_against_the_night_sky_sharp";
+    let (mut s, w, h) = lit_plate(vec![Light {
+        shape: LightShape::String {
+            path: vec![
+                Point3::new(-2000.0, 3000.0, 600.0),
+                Point3::new(2000.0, 3000.0, 600.0),
+            ],
+            spacing: 400.0,
+            sag: 0.0,
+        },
+        color: [1.0, 0.8, 0.5],
+        power: 20.0,
+        radius: 8.0,
+    }]);
+    // Looking level along +y at the string, the plate below the view, at
+    // an exposure that shows the bulbs white.
+    s.exposure = 6.0;
+    s.camera = Camera3d::placed(
+        Point3::new(0.0, -1000.0, 600.0),
+        Point3::new(0.0, 3000.0, 600.0),
+        Projection::Perspective,
+        40f64.to_radians(),
+        Vec3::Z,
+    )
+    .unwrap();
+    let o = RenderOptions3d {
+        denoise: true,
+        ..plate_opts(w, h, 64)
+    };
+    let Some(img) = image(test, &s, &o) else {
+        return;
+    };
+    keep("bulbs-denoised", &img);
+    let px = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        img.rgba[i].max(img.rgba[i + 1]).max(img.rgba[i + 2])
+    };
+    // The bulbs' row (y = 600 is the horizon line through the eye).
+    let f = build_frame(&s, w, h);
+    let (_, row, _) = s
+        .camera
+        .project(Point3::new(0.0, 3000.0, 600.0), w, h, f.near_far)
+        .unwrap();
+    let row = row as u32;
+    let lit = (0..w).filter(|&x| px(x, row) > 128).count();
+    eprintln!("  bright pixels on the bulbs' row: {lit}");
+    assert!(lit >= 8, "the bulbs are seen");
+    // Above and below the row, away from the bulbs, the sky stays black.
+    let mut worst = 0;
+    for y in 0..h {
+        if (y as i64 - row as i64).abs() <= 3 {
+            continue;
+        }
+        for x in 0..w {
+            worst = worst.max(px(x, y));
+        }
+    }
+    eprintln!("  brightest sky pixel off the row: {worst}");
+    assert!(worst <= 2, "light spread into the sky: {worst}");
 }

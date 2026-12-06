@@ -44,7 +44,7 @@
 use crate::bvh::{Aabb, Bvh, Node};
 use crate::{Gpu, Progress, Quality, Render3dError, Renderer3d, Target, TARGET_FORMAT};
 use cadview_core::scene3d::{
-    mat_inverse, Frame3d, Mat4, Pattern, RenderMesh, MAX_CLIP_PLANES, MAX_PORTALS,
+    mat_inverse, mat_vec, Frame3d, Mat4, Pattern, RenderMesh, MAX_CLIP_PLANES, MAX_PORTALS,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -126,12 +126,14 @@ pub struct TraceStats {
 }
 
 /// Bytes of one item of `Globals` in `trace.wgsl`.
-const GLOBALS_SIZE: usize = (14 + MAX_CLIP_PLANES + 2 + 3 * MAX_PORTALS) * 16;
-/// Bytes of the denoiser's guides per pixel (three vec4).
-const AUX_SIZE: u64 = 48;
+const GLOBALS_SIZE: usize = (14 + MAX_CLIP_PLANES + 2 + 3 * MAX_PORTALS + 1) * 16;
+/// Bytes of the denoiser's guides per pixel (four vec4).
+const AUX_SIZE: u64 = 64;
 const INSTANCE_SIZE: usize = 2 * 64 + 16;
 const MATERIAL_SIZE: usize = 9 * 16;
 const TRI_SIZE: usize = 48;
+/// Most emitting parts sampled directly (more emit, found only by paths).
+pub const MAX_EMITTERS: usize = 128;
 /// A cached mesh hierarchy unused for this many frames is dropped.
 const CACHE_FRAMES: u64 = 3;
 /// Aim for compute passes of about this long (native), well under the
@@ -303,6 +305,174 @@ fn v4(c: [f64; 3], w: f64) -> [f32; 4] {
 
 fn lum(c: [f64; 3]) -> f64 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// The light table `trace.wgsl` reads after the vertex normals (see its
+/// "Lights" section): the frame's lights, then the emitting items, each four
+/// vec4; then the strings' bulbs and the emitting items' triangles in world
+/// space. Indices are from the table's start.
+struct LightTable {
+    data: Vec<[f32; 4]>,
+    entries: u32,
+    /// Per frame item: 1 + its entry, or 0.
+    emitter_of: Vec<u32>,
+}
+
+/// Does `m` emit light?
+fn emits(m: &cadview_core::scene3d::Material) -> bool {
+    m.emission.iter().any(|&e| e.is_finite() && e > 0.0)
+}
+
+fn light_table(frame: &Frame3d<'_>) -> LightTable {
+    let mut entries: Vec<[[f32; 4]; 4]> = Vec::new();
+    let mut tail: Vec<[f32; 4]> = Vec::new();
+    // Tail indices are fixed up once the entry count is known.
+    let mut fix: Vec<usize> = Vec::new();
+    let f = |v: f64| v as f32;
+    let bits = |v: u32| f32::from_bits(v);
+    for l in &frame.lights {
+        let y = lum(l.intensity);
+        if l.centers.len() == 1 {
+            let c = l.centers[0];
+            let (kind, axis, co, ci) = match l.spot {
+                Some((a, co, ci)) => (1.0, [a.x, a.y, a.z], co, ci),
+                None => (0.0, [0.0; 3], -2.0, -1.0),
+            };
+            entries.push([
+                [f(c.x), f(c.y), f(c.z), f(l.radius)],
+                v4(l.intensity, kind),
+                [f(axis[0]), f(axis[1]), f(axis[2]), f(co)],
+                [f(ci), f(y), 0.0, 0.0],
+            ]);
+        } else {
+            // A string: its bulbs' bounding sphere, then the bulbs.
+            let n = l.centers.len();
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for c in &l.centers {
+                for (k, v) in [c.x, c.y, c.z].into_iter().enumerate() {
+                    lo[k] = lo[k].min(v);
+                    hi[k] = hi[k].max(v);
+                }
+            }
+            let mid: [f64; 3] = std::array::from_fn(|k| 0.5 * (lo[k] + hi[k]));
+            let reach = l
+                .centers
+                .iter()
+                .map(|c| {
+                    ((c.x - mid[0]).powi(2) + (c.y - mid[1]).powi(2) + (c.z - mid[2]).powi(2))
+                        .sqrt()
+                })
+                .fold(0.0, f64::max)
+                + l.radius;
+            fix.push(entries.len());
+            entries.push([
+                [f(mid[0]), f(mid[1]), f(mid[2]), f(reach * 1.0001 + 1e-3)],
+                v4(l.intensity, 2.0),
+                [bits(tail.len() as u32), bits(n as u32), f(l.radius), 0.0],
+                [0.0, f(y * n as f64), 0.0, 0.0],
+            ]);
+            for c in &l.centers {
+                tail.push([f(c.x), f(c.y), f(c.z), 0.0]);
+            }
+        }
+    }
+    let mut emitter_of = vec![0u32; frame.items.len()];
+    let mut emitters = 0;
+    for (i, it) in frame.items.iter().enumerate() {
+        if emitters >= MAX_EMITTERS || !emits(&it.material) || it.mesh.triangles.is_empty() {
+            continue;
+        }
+        let m = it.mesh;
+        let world: Vec<[f64; 3]> = m
+            .positions
+            .iter()
+            .map(|p| {
+                let w = mat_vec(&it.model, [p.x, p.y, p.z, 1.0]);
+                [w[0], w[1], w[2]]
+            })
+            .collect();
+        let mut tris = Vec::with_capacity(m.triangles.len());
+        let mut area = 0.0;
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for t in &m.triangles {
+            let [a, b, c] = t.map(|k| world[k as usize]);
+            let e1: [f64; 3] = std::array::from_fn(|k| b[k] - a[k]);
+            let e2: [f64; 3] = std::array::from_fn(|k| c[k] - a[k]);
+            let cr = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let ta = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+            if ta.is_nan() || ta <= 0.0 {
+                continue;
+            }
+            for p in [a, b, c] {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            area += ta;
+            tris.push((a, e1, e2, area));
+        }
+        if tris.is_empty() {
+            continue;
+        }
+        let mid: [f64; 3] = std::array::from_fn(|k| 0.5 * (lo[k] + hi[k]));
+        let reach = 0.5
+            * ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt();
+        let e = it
+            .material
+            .emission
+            .map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+        fix.push(entries.len());
+        emitter_of[i] = entries.len() as u32 + 1;
+        entries.push([
+            [f(mid[0]), f(mid[1]), f(mid[2]), f(reach.max(1e-3))],
+            v4(e, 3.0),
+            [
+                bits(tail.len() as u32),
+                bits(tris.len() as u32),
+                f(area),
+                0.0,
+            ],
+            [0.0, f(lum(e) * area), 0.0, 0.0],
+        ]);
+        let n = tris.len();
+        for (k, (a, e1, e2, run)) in tris.into_iter().enumerate() {
+            // The running share of the area; the last is exactly 1.
+            let share = if k + 1 == n { 1.0 } else { run / area };
+            tail.push([f(a[0]), f(a[1]), f(a[2]), f(share)]);
+            tail.push([f(e1[0]), f(e1[1]), f(e1[2]), 0.0]);
+            tail.push([f(e2[0]), f(e2[1]), f(e2[2]), 0.0]);
+        }
+        emitters += 1;
+    }
+    let base = 4 * entries.len() as u32;
+    for i in fix {
+        let first = entries[i][2][0].to_bits() + base;
+        entries[i][2][0] = f32::from_bits(first);
+    }
+    let mut data: Vec<[f32; 4]> = entries.iter().flatten().copied().collect();
+    data.extend(tail);
+    LightTable {
+        data,
+        entries: entries.len() as u32,
+        emitter_of,
+    }
+}
+
+/// Entries of `frame`'s light table (as [`light_table`] counts them).
+fn light_entries(frame: &Frame3d<'_>) -> u32 {
+    let emitters = frame
+        .items
+        .iter()
+        .filter(|it| emits(&it.material) && !it.mesh.triangles.is_empty())
+        .count()
+        .min(MAX_EMITTERS);
+    (frame.lights.len() + emitters) as u32
 }
 
 fn mesh_key(m: &Arc<RenderMesh>) -> usize {
@@ -704,6 +874,16 @@ impl PathTracer {
         } else {
             1.0
         };
+        // With lights or emitting parts, the environment may be all but
+        // dark (night): the reference is then at least what the exposure
+        // shows as white, so light that bounces off what the lamps light is
+        // kept.
+        let entries = light_entries(frame);
+        let white = if entries > 0 && frame.exposure > 0.0 {
+            white.max(1.0 / frame.exposure)
+        } else {
+            white
+        };
         let clamp = if self.settings.clamp > 0.0 {
             self.settings.clamp * white
         } else {
@@ -757,6 +937,16 @@ impl PathTracer {
                 None => push_f32(&mut g, &[0.0; 12]),
             }
         }
+        // The light table starts after the vertex normals of the distinct
+        // meshes (in rebuild's order).
+        let mut seen = std::collections::HashSet::new();
+        let base: usize = frame
+            .items
+            .iter()
+            .filter(|it| !it.mesh.triangles.is_empty() && seen.insert(mesh_key(it.mesh)))
+            .map(|it| it.mesh.normals.len())
+            .sum();
+        push_u32(&mut g, &[entries, base as u32, 0, 0]);
         debug_assert_eq!(g.len(), GLOBALS_SIZE);
         g
     }
@@ -869,6 +1059,11 @@ impl PathTracer {
             vert_base += m.normals.len() as u32;
             triangles += m.tris.len();
         }
+        let table = light_table(frame);
+        debug_assert_eq!(table.entries, light_entries(frame));
+        for d in &table.data {
+            push_f32(&mut normals, d);
+        }
         // Instances and the top-level hierarchy over their world boxes.
         let mut inst_boxes = Vec::new();
         let mut inst: Vec<Vec<u8>> = Vec::new();
@@ -882,7 +1077,10 @@ impl PathTracer {
             let to_object = mat_inverse(&it.model).unwrap_or(cadview_core::scene3d::IDENTITY4);
             push_f32(&mut b, &mat_f32(&to_object));
             push_f32(&mut b, &mat_f32(&it.model));
-            push_u32(&mut b, &[roots[&mesh_key(it.mesh)], i as u32, 0, 0]);
+            push_u32(
+                &mut b,
+                &[roots[&mesh_key(it.mesh)], i as u32, table.emitter_of[i], 0],
+            );
             inst.push(b);
         }
         let mut tlas: Vec<u8> = Vec::new();
@@ -1101,6 +1299,21 @@ impl PathTracer {
             }
         }
         k.extend_from_slice(&frame.exposure.to_le_bytes());
+        for l in &frame.lights {
+            k.extend_from_slice(&(l.centers.len() as u64).to_le_bytes());
+            let spot = l
+                .spot
+                .map_or([0.0; 5], |(a, co, ci)| [a.x, a.y, a.z, co, ci]);
+            let vals = [l.radius, l.intensity[0], l.intensity[1], l.intensity[2]];
+            for v in vals.iter().chain(spot.iter()) {
+                k.extend_from_slice(&v.to_le_bytes());
+            }
+            for c in &l.centers {
+                for v in [c.x, c.y, c.z] {
+                    k.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
         k
     }
 }
@@ -1271,7 +1484,7 @@ mod tests {
 
     #[test]
     fn layouts_match_the_shader() {
-        assert_eq!(GLOBALS_SIZE, 512);
+        assert_eq!(GLOBALS_SIZE, 528);
         assert_eq!(INSTANCE_SIZE, 144);
         assert_eq!(MATERIAL_SIZE, 144);
         assert_eq!(std::mem::size_of::<[f32; 12]>(), TRI_SIZE);

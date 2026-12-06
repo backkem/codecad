@@ -28,7 +28,8 @@ struct Params {
 @group(0) @binding(0) var<uniform> P: Params;
 // The tracer's running sums: rgb, w = samples.
 @group(0) @binding(1) var<storage, read> accum: array<vec4<f32>>;
-// Three per pixel: (albedo, luminance^2), (normal, hits), (position, footprint).
+// Four per pixel: (albedo, luminance^2), (normal, hits), (position,
+// footprint), (light seen directly, -): see `direct`.
 @group(0) @binding(2) var<storage, read> aux: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read_write> dst: array<vec4<f32>>;
@@ -54,9 +55,9 @@ struct Guide {
 fn guide(i: u32) -> Guide {
     var g: Guide;
     let n = max(accum[i].w, 1.0);
-    let a0 = aux[3u * i];
-    let a1 = aux[3u * i + 1u];
-    let a2 = aux[3u * i + 2u];
+    let a0 = aux[4u * i];
+    let a1 = aux[4u * i + 1u];
+    let a2 = aux[4u * i + 2u];
     g.albedo = a0.rgb / n;
     g.normal = a1.xyz / n;
     let h = max(a1.w, 1.0);
@@ -64,6 +65,14 @@ fn guide(i: u32) -> Guide {
     g.footprint = a2.w / h;
     g.hit = a1.w > 0.0;
     return g;
+}
+
+// The mean radiance of lights the camera sees directly (their spheres,
+// the bulbs of a string): kept out of the filter and added back after it,
+// so a bulb a pixel wide stays a sharp point instead of spreading into the
+// dark sky around it.
+fn direct(i: u32) -> vec3<f32> {
+    return aux[4u * i + 3u].rgb / max(accum[i].w, 1.0);
 }
 
 fn divisor(g: Guide) -> vec3<f32> {
@@ -81,13 +90,13 @@ fn prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let i = index(id.x, id.y);
     let n = max(accum[i].w, 1.0);
-    let c = accum[i].rgb / n;
+    let c = max(accum[i].rgb / n - direct(i), vec3<f32>(0.0));
     let gd = guide(i);
     let a = divisor(gd);
     // Variance of the mean luminance from the sum of squares, turned into
     // irradiance units.
     let l = lum(c);
-    let var_sample = max(aux[3u * i].w / n - l * l, 0.0);
+    let var_sample = max(aux[4u * i].w / n - l * l, 0.0);
     let la = max(lum(a), ALBEDO_EPS);
     let v = var_sample / n / (la * la);
     dst[i] = vec4<f32>(c / a, v);
@@ -177,5 +186,5 @@ fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let i = index(id.x, id.y);
-    dst[i] = vec4<f32>(src[i].rgb * divisor(guide(i)), 1.0);
+    dst[i] = vec4<f32>(src[i].rgb * divisor(guide(i)) + direct(i), 1.0);
 }

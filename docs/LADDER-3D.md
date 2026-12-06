@@ -743,6 +743,58 @@ machine); every first-slice test passes unchanged in substance.
   room's sun patch). Caustics. Brushing that follows a swept part's own
   direction. HDR environments. Haze on parts (only the ground fades).
 
+### 3D5a, lights for dusk and night (2026-12-06)
+
+Lamps, glowing parts that light their surroundings, and environments for
+dusk and night, in real light units. Reference: `docs/api-surface.md`,
+"Lights, dusk and night"; example 13.
+
+- **Units.** `scene3d::LUX` (1/32 000) ties the renderer's relative light
+  to lux: the "sky" preset gives a level surface about 110 000 lux. Lamps
+  are given in lumens; "dusk" (about 500 lux) and "night" (moon 0.3 lux)
+  presets are in the same units, so night scenes use the exposure a camera
+  would (+10 to +12 stops). Existing presets and renders are unchanged.
+- **Lights** (`Light`, `FrameLight`, render option `lights`): points, spots
+  (cone, smoothstep fade, the power is what leaves the cone) and strings of
+  bulbs along a drooping polyline (one entry, up to 8192 bulbs in all), each
+  a sphere of a given radius. Next-event estimation picks a light by the
+  irradiance it could give the shading point (power over distance
+  squared), a bulb of a string the same way, then a direction in the
+  sphere's cone, weighted against BSDF sampling by the power heuristic; a
+  sphere too small to sample as a cone (1 - cos below 2e-7) is a point.
+  Closed forms: a point and a 40 mm ball light a plate by the inverse square
+  law within 0.01 % at 256 samples, a spot within 0.04 % inside its cone and
+  exactly 0 outside it, its flux on the plate integrates to its power
+  (500.0 lm of 500), a string of 19 bulbs matches the sum of its bulbs within
+  0.2 %.
+- **Emitting parts** are sampled directly too (by area, up to 128 parts):
+  the sphere light of the closed-form test is within 2 % at 256 samples
+  (it needed 16 384 before). A light ball and an emitting mesh ball of the
+  same radiance light a glossy metal plate alike (mean within 0.5 %, the
+  highlight within 0.6 %), which checks the weighting both ways.
+- **Fixtures.** Shadow rays stop at every part, a lamp's own housing
+  included, and pass through glass as the sun's do (tint, Fresnel at each
+  face, not bent), up to the light's sphere. A box lantern glazed on one
+  face lights the floor in front of it at the open-air closed form times the
+  glass's transmission (within 2.8 %, the rest is light bouncing inside the
+  box) and the floor on its three walled sides and below it not at all
+  (under 1e-5 of the lit side).
+- **Denoiser.** Light the camera sees directly (lamps' spheres, bulbs) is
+  summed apart and added back after filtering: bulbs a pixel wide stayed
+  points instead of spreading as specks into the night sky (brightest sky
+  pixel 2 levels, was 79).
+- **Indirect clamp.** With lights, its reference is at least what the
+  exposure shows as white, so light bouncing off lamp-lit surfaces is not
+  clamped away under a black sky.
+- **Working render.** A part with `emission` is drawn in the emission's hue
+  at full brightness (`working_glow`), so lamps read as lit in the app.
+- **Example 13**: the play tower with a wall lantern, three bollards,
+  fairy lights and a fire bowl, at dusk (+7.5) and at night (+12).
+- **Open.** A light hierarchy (selection is linear in the number of
+  lights, fine for the 128 allowed, not for thousands); IES profiles; area
+  lights other than spheres; textured emission; caustics from lamps behind
+  thick glass (shadow rays are not bent).
+
 ### 3D in the browser: 3D2b's viewport and 3D5a's browser side (2026-11-18)
 
 The browser shows parts in both render modes, from the same core code as

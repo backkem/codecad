@@ -4,9 +4,9 @@
 
 use cadview_core::scene3d::{
     build_frame, contrast_ratio, default_section_color, encode_srgb, shapes, srgb_to_linear,
-    Background, Camera3d, ClipPlane, EdgeStyle, Frame3d, Ground, LightFrame, Lighting, Material,
-    NamedView, Occlusion, Projection, RenderMesh, Scene3d, SceneItem, DEFAULT_CREASE_DEG,
-    LIGHT_BACKGROUND, VIEWER_BACKGROUND,
+    working_glow, Background, Camera3d, ClipPlane, EdgeStyle, Frame3d, Ground, LightFrame,
+    Lighting, Material, NamedView, Occlusion, Projection, RenderMesh, Scene3d, SceneItem,
+    DEFAULT_CREASE_DEG, LIGHT_BACKGROUND, VIEWER_BACKGROUND,
 };
 use cadview_core::solid::{Placement, Point3, TriMesh, Vec3};
 use cadview_render3d::raster::RasterRenderer;
@@ -241,6 +241,52 @@ fn box_faces_follow_the_key_light() {
         l.push(lum(got));
     }
     assert!(l[0] > l[1] && l[1] > l[2], "lit > grazing > away: {l:?}");
+}
+
+/// An emissive part reads as lit in the working render: its faces show the
+/// emission's hue at full brightness ([`working_glow`]), not the key light's
+/// shading, so a lamp is seen in the app's view.
+#[test]
+fn emissive_parts_glow_in_the_working_render() {
+    let lamp = Material {
+        emission: [8.0, 5.0, 2.0],
+        ..Material::from_srgb8(40, 40, 40)
+    };
+    let mut s = one(&unit_box(), lamp);
+    s.add_mesh(
+        &unit_box(),
+        Placement::translation(2.0, 0.0, 0.0),
+        Material::from_srgb8(40, 40, 40),
+    );
+    s.camera = Camera3d::new(NamedView::Isometric, Projection::Orthographic);
+    let opts = RenderOptions3d::default();
+    let Some(img) = render("emissive_parts_glow_in_the_working_render", &s, &opts) else {
+        return;
+    };
+    let prepared = prepare_scene(&s, &opts);
+    let f = frame_of(&prepared, &opts);
+    let cam = &prepared.camera;
+    let glow = working_glow(&lamp).unwrap();
+    assert_eq!(glow, [1.0, 0.625, 0.25]);
+    for (name, p, n) in [
+        ("front", Point3::new(0.5, 0.0, 0.5), -Vec3::Y),
+        ("top", Point3::new(0.5, 0.5, 1.0), Vec3::Z),
+    ] {
+        let got = at(&img, &f, cam, p);
+        let want = f.expected_srgb(p, n, &lamp);
+        eprintln!("lamp {name}: {got:?}, reference {want:?}");
+        assert_close(got, want, 2, name);
+        assert!(got[0] > 200, "{name} is bright");
+    }
+    // The plain box beside it is shaded as before.
+    let dark = Material::from_srgb8(40, 40, 40);
+    let p = Point3::new(2.5, 0.0, 0.5);
+    assert_close(
+        at(&img, &f, cam, p),
+        f.expected_srgb(p, -Vec3::Y, &dark),
+        2,
+        "plain",
+    );
 }
 
 /// The largest jump between neighbouring pixels across the middle row of a

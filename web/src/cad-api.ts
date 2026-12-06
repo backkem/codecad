@@ -381,14 +381,19 @@ export interface RenderOptions {
   };
   /**
    * Presentation renders: the light. "studio" (default: a grey dome and a
-   * soft key light that follows the camera) or "sky" (daylight, a sharp
-   * sun), or an object to adjust one. Colours are sRGB.
+   * soft key light that follows the camera), "sky" (daylight, a sharp sun,
+   * about 110 000 lux on a level surface), "dusk" (a low warm sun, about
+   * 500 lux; exposure about +7.5) or "night" (a dark sky and the moon as
+   * the sun, 0.3 lux; exposure +10 to +12), or an object to adjust one.
+   * Colours are sRGB.
    */
   environment?:
     | "studio"
     | "sky"
+    | "dusk"
+    | "night"
     | {
-        preset?: "studio" | "sky";
+        preset?: "studio" | "sky" | "dusk" | "night";
         zenith?: [number, number, number] | string;
         horizon?: [number, number, number] | string;
         /** Below the horizon (a `ground` covers it). */
@@ -430,7 +435,53 @@ export interface RenderOptions {
    * directly; the image converges faster, to the same result.
    */
   portals?: { origin: Point3; u: Point3; v: Point3 }[];
+  /**
+   * Presentation renders: up to 128 lamps, each a glowing sphere. Power is
+   * in lumens (the renderer's light is in real units, see `environment`);
+   * colours are sRGB and set only the hue. Every part casts shadow, the
+   * fixture a lamp sits in included; glass lets light through, tinted. A
+   * string is one entry however many bulbs it has.
+   */
+  lights?: RenderLight[];
 }
+
+/** One lamp of the `lights` render option (mm, lumens, sRGB). */
+export type RenderLight =
+  | {
+      kind: "point";
+      position: Point3;
+      power: number;
+      /** Radius of the glowing sphere, mm. Default 10. */
+      radius?: number;
+      color?: [number, number, number] | string;
+    }
+  | {
+      kind: "spot";
+      position: Point3;
+      /** The cone's axis. Default straight down. */
+      direction?: Point3;
+      /** Full cone angle in degrees. Default 60. */
+      angle?: number;
+      /** The outer share of the half-angle that fades out, 0 to 1. Default 0.15. */
+      blend?: number;
+      /** Lumens, all of it inside the cone. */
+      power: number;
+      radius?: number;
+      color?: [number, number, number] | string;
+    }
+  | {
+      kind: "string";
+      /** A polyline; a bulb at its start and every `spacing` mm along it. */
+      path: Point3[];
+      spacing: number;
+      /** How far each segment droops at its middle, mm. Default 0. */
+      sag?: number;
+      /** Lumens of each bulb. */
+      powerPerBulb: number;
+      /** Each bulb's radius, mm. Default 6. */
+      radius?: number;
+      color?: [number, number, number] | string;
+    };
 
 /**
  * Physical parameters of one material. Every field is optional; a missing

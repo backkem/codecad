@@ -41,6 +41,9 @@ struct Item {
     mat: vec4<f32>,
     // rgb: linear section colour.
     section: vec4<f32>,
+    // An emissive part (w = 1): the emission's hue at full brightness
+    // (cadview_core::scene3d::working_glow).
+    glow: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -92,6 +95,9 @@ fn tone_map(c_in: vec3<f32>) -> vec3<f32> {
 // cadview_core::scene3d::shade, tone mapped. `n` faces the viewer.
 fn shade(n: vec3<f32>, world: vec3<f32>, it: u32) -> vec3<f32> {
     let v = normalize(g.eye.xyz - world * g.eye.w);
+    if (items[it].glow.w > 0.5) {
+        return items[it].glow.rgb * (0.8 + 0.2 * max(dot(n, v), 0.0));
+    }
     let l = g.key.xyz;
     let lf = g.fill.xyz;
     let base = clamp(items[it].base.rgb, vec3<f32>(0.0), vec3<f32>(1.0));

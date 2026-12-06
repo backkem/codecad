@@ -51,6 +51,8 @@ struct Globals {
     portal_count: vec4<u32>,
     // Per portal: corner (w: area), edge u, edge v (a rectangle).
     portals: array<vec4<f32>, 12>,
+    // x: entries in the light table, y: where it starts in `data`.
+    lights: vec4<u32>,
 };
 
 struct Node {
@@ -71,7 +73,8 @@ struct Tri {
 struct Instance {
     to_object: mat4x4<f32>,
     to_world: mat4x4<f32>,
-    // x: root node of the mesh's BVH, y: material index, z and w unused.
+    // x: root node of the mesh's BVH, y: material index, z: 1 + its entry
+    // in the light table if it emits light (0 if not), w unused.
     info: vec4<u32>,
 };
 
@@ -99,13 +102,20 @@ struct Mat {
 @group(0) @binding(1) var<storage, read> tlas: array<Node>;
 @group(0) @binding(2) var<storage, read> blas: array<Node>;
 @group(0) @binding(3) var<storage, read> tris: array<Tri>;
-@group(0) @binding(4) var<storage, read> normals: array<vec4<f32>>;
+// The vertex normals, then the light table (from g.lights.y): per entry
+// four vec4 (see `Light`), then the strings' bulbs (one vec4 each) and the
+// emitting parts' triangles in world space (three vec4 each: corner with
+// w the running share of the part's area, edge, edge). One buffer, so the
+// shader stays within WebGPU's default of eight storage buffers.
+@group(0) @binding(4) var<storage, read> data: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> instances: array<Instance>;
 @group(0) @binding(6) var<storage, read> materials: array<Mat>;
 @group(0) @binding(7) var<storage, read_write> accum: array<vec4<f32>>;
-// The denoiser's guides (flag 8), summed over samples, three per pixel:
+// The denoiser's guides (flag 8), summed over samples, four per pixel:
 // (albedo, luminance^2 of the sample), (normal, 1 if it hit), (position,
-// footprint) with position and footprint counted only for hits.
+// footprint) with position and footprint counted only for hits, and the
+// radiance of lights the camera saw directly (which the denoiser leaves
+// alone; the luminance^2 is of the rest).
 @group(0) @binding(8) var<storage, read_write> aux: array<vec4<f32>>;
 
 const PI: f32 = 3.14159265358979;
@@ -699,9 +709,373 @@ fn sample_sun() -> vec3<f32> {
     return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * z);
 }
 
+// ── Lights (cadview_core::scene3d::FrameLight) and emitting parts ──────
+//
+// The light table: one entry per light (a point, a spot, a string of
+// bulbs) and per emitting part. Entry i is data[b + 4i .. b + 4i + 3]:
+//   0: centre (of the bounding sphere for a string or a part), w: radius
+//      (the sphere's, or the bounding sphere's)
+//   1: rgb radiant intensity per sphere along the axis (radiance for a
+//      part), w: kind (0 point, 1 spot, 2 string, 3 part)
+//   2: spot: axis, w: cos of the outer cone; string: x first bulb (from
+//      the start of the table, as all indices here), y
+//      bulbs (bitcast), z bulb radius; part: x first triangle, y
+//      triangles (bitcast), z area
+//   3: x: spot: cos of the inner cone, y: strength (luminance of the
+//      intensity, times the bulbs or the area)
+//
+// Next-event estimation picks one entry with a probability proportional to
+// strength / max(d^2, radius^2) at the shading point (an estimate of the
+// irradiance it gives there), then one bulb of a string the same way and
+// one triangle of a part by area, then a direction toward it. A ray that
+// meets a light's sphere or an emitting part is weighted against that by
+// the power heuristic, as for the sun.
+
+fn light_count() -> u32 {
+    return g.lights.x;
+}
+
+fn light_row(i: u32, r: u32) -> vec4<f32> {
+    return data[g.lights.y + 4u * i + r];
+}
+
+fn light_kind(i: u32) -> u32 {
+    return u32(light_row(i, 1u).w + 0.5);
+}
+
+// The spot fade at the direction from its centre c toward point x
+// (cadview_core::scene3d::spot_falloff).
+fn spot_at(i: u32, c: vec3<f32>, x: vec3<f32>) -> f32 {
+    if (light_kind(i) != 1u) {
+        return 1.0;
+    }
+    let r2 = light_row(i, 2u);
+    let v = x - c;
+    let l = length(v);
+    if (l <= 0.0) {
+        return 1.0;
+    }
+    return smoothstep(r2.w, light_row(i, 3u).x, dot(v / l, r2.xyz));
+}
+
+// The selection weight of entry i at x.
+fn light_weight(i: u32, x: vec3<f32>) -> f32 {
+    let r0 = light_row(i, 0u);
+    let v = r0.xyz - x;
+    let d2 = max(dot(v, v), max(r0.w * r0.w, 1e-12));
+    return light_row(i, 3u).y * spot_at(i, r0.xyz, x) / d2;
+}
+
+fn light_weight_sum(x: vec3<f32>) -> f32 {
+    var w = 0.0;
+    for (var i = 0u; i < light_count(); i++) {
+        w += light_weight(i, x);
+    }
+    return w;
+}
+
+// 1 - cos of the half-angle a sphere of radius^2 r2 subtends at distance^2
+// d2, in a form that keeps its precision for small spheres far away.
+fn cone_one_minus_cos(d2: f32, r2: f32) -> f32 {
+    let s2 = r2 / d2;
+    return s2 / (1.0 + sqrt(max(0.0, 1.0 - s2)));
+}
+
+// A sphere this small, seen from where it is seen, is taken as a point:
+// sampled toward its centre (no weighting), never counted when a ray meets
+// it. 1 - cos below this is beyond f32's resolution near 1.
+const POINT_CONE: f32 = 2e-7;
+
+// The bulb of a string picked at x: weights 1 / max(d^2, radius^2).
+fn bulb_weight(p: vec3<f32>, x: vec3<f32>, r: f32) -> f32 {
+    let v = p - x;
+    return 1.0 / max(dot(v, v), max(r * r, 1e-12));
+}
+
+fn bulb_weight_sum(i: u32, x: vec3<f32>) -> f32 {
+    let r2 = light_row(i, 2u);
+    let first = g.lights.y + bitcast<u32>(r2.x);
+    let n = bitcast<u32>(r2.y);
+    var w = 0.0;
+    for (var k = 0u; k < n; k++) {
+        w += bulb_weight(data[first + k].xyz, x, r2.z);
+    }
+    return w;
+}
+
+// A direction in the cone around unit `n` with 1 - cos of its half-angle
+// `omc`, uniform in solid angle.
+fn sample_cone(n: vec3<f32>, omc: f32) -> vec3<f32> {
+    let omz = rand() * omc;
+    let z = 1.0 - omz;
+    let r = sqrt(max(0.0, omz * (2.0 - omz)));
+    let phi = 2.0 * PI * rand();
+    let sg = select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (sg + n.z);
+    let bb = n.x * n.y * a;
+    let t = vec3<f32>(1.0 + sg * n.x * n.x * a, sg * bb, -sg * n.x);
+    let b = vec3<f32>(bb, sg + n.y * n.y * a, -n.y);
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * z);
+}
+
+// Entry distance of the ray (o, unit d) into the sphere (c, r), or INF; a
+// ray starting inside does not meet it.
+fn sphere_hit(o: vec3<f32>, d: vec3<f32>, c: vec3<f32>, r: f32) -> f32 {
+    let oc = c - o;
+    let b = dot(oc, d);
+    let q = dot(oc, oc) - r * r;
+    if (q <= 0.0) {
+        return INF;
+    }
+    // r^2 minus the squared distance of the centre from the ray: precise
+    // for a small sphere far away, where b^2 - q cancels.
+    let perp = oc - d * b;
+    let disc = r * r - dot(perp, perp);
+    if (disc < 0.0 || b <= 0.0) {
+        return INF;
+    }
+    // The nearer root, without cancellation: q / (b + sqrt(disc)).
+    return q / (b + sqrt(disc));
+}
+
+// What next-event estimation of the lights adds at a surface: the light
+// arriving at `origin` from one sampled light, times the BSDF.
+struct LightSample {
+    // Direction toward the light and the distance shadow rays go.
+    wl: vec3<f32>,
+    tmax: f32,
+    // Radiance (or, for a point, irradiance per unit cosine) over pdf.
+    value: vec3<f32>,
+    // Solid-angle pdf for the power heuristic; 0: no weighting (a point).
+    pdf: f32,
+    ok: bool,
+};
+
+fn sample_light(x: vec3<f32>, w_sum: f32) -> LightSample {
+    var ls: LightSample;
+    ls.ok = false;
+    let n = light_count();
+    // Pick an entry.
+    var u = rand() * w_sum;
+    var i = n - 1u;
+    var wi = 0.0;
+    for (var k = 0u; k < n; k++) {
+        wi = light_weight(k, x);
+        if (u < wi) {
+            i = k;
+            break;
+        }
+        u -= wi;
+    }
+    wi = light_weight(i, x);
+    if (wi <= 0.0) {
+        return ls;
+    }
+    let p_sel = wi / w_sum;
+    let kind = light_kind(i);
+    let r1 = light_row(i, 1u);
+    if (kind == 3u) {
+        // An emitting part: a triangle by area, a uniform point on it.
+        let r2 = light_row(i, 2u);
+        let first = g.lights.y + bitcast<u32>(r2.x);
+        let count = bitcast<u32>(r2.y);
+        let ut = rand();
+        var lo = 0u;
+        var hi = count - 1u;
+        loop {
+            if (lo >= hi) {
+                break;
+            }
+            let mid = (lo + hi) / 2u;
+            if (ut < data[first + 3u * mid].w) {
+                hi = mid;
+            } else {
+                lo = mid + 1u;
+            }
+        }
+        let tri = first + 3u * lo;
+        let p0 = data[tri].xyz;
+        let e1 = data[tri + 1u].xyz;
+        let e2 = data[tri + 2u].xyz;
+        let su = sqrt(rand());
+        let b1 = su * (1.0 - rand());
+        let b2 = su - b1;
+        let y = p0 + e1 * b1 + e2 * b2;
+        if (clip_count() > 0u && removed(y)) {
+            return ls;
+        }
+        let v = y - x;
+        let d2 = dot(v, v);
+        let dist = sqrt(d2);
+        if (dist <= 0.0) {
+            return ls;
+        }
+        ls.wl = v / dist;
+        let nt = cross(e1, e2);
+        let cl = abs(dot(nt, ls.wl)) / max(length(nt), 1e-30);
+        if (cl < 1e-6) {
+            return ls;
+        }
+        ls.pdf = p_sel * d2 / (r2.z * cl);
+        ls.value = r1.rgb / ls.pdf;
+        // Stop short of the triangle itself.
+        ls.tmax = dist * (1.0 - 1e-4);
+        ls.ok = true;
+        return ls;
+    }
+    // A sphere: the light's own, or one bulb of a string.
+    var c = light_row(i, 0u).xyz;
+    var r = light_row(i, 0u).w;
+    var p_b = 1.0;
+    if (kind == 2u) {
+        let r2 = light_row(i, 2u);
+        let first = g.lights.y + bitcast<u32>(r2.x);
+        let nb = bitcast<u32>(r2.y);
+        r = r2.z;
+        let bw = bulb_weight_sum(i, x);
+        var ub = rand() * bw;
+        var b = nb - 1u;
+        for (var k = 0u; k < nb; k++) {
+            let w = bulb_weight(data[first + k].xyz, x, r);
+            if (ub < w) {
+                b = k;
+                break;
+            }
+            ub -= w;
+        }
+        c = data[first + b].xyz;
+        p_b = bulb_weight(c, x, r) / bw;
+    }
+    let f = spot_at(i, c, x);
+    if (f <= 0.0) {
+        return ls;
+    }
+    let v = c - x;
+    let d2 = dot(v, v);
+    let r2s = r * r;
+    let omc = select(0.0, cone_one_minus_cos(d2, r2s), d2 > r2s && r > 0.0);
+    if (omc < POINT_CONE) {
+        // A point (or x inside the sphere): toward the centre, the inverse
+        // square law, no weighting.
+        let dist = sqrt(d2);
+        if (dist <= 0.0) {
+            return ls;
+        }
+        ls.wl = v / dist;
+        ls.tmax = dist;
+        ls.value = r1.rgb * f / (max(d2, r2s) * p_sel * p_b);
+        ls.pdf = 0.0;
+        ls.ok = true;
+        return ls;
+    }
+    let dist_c = sqrt(d2);
+    ls.wl = sample_cone(v / dist_c, omc);
+    let th = sphere_hit(x, ls.wl, c, r);
+    ls.tmax = select(dist_c, th, th < INF);
+    // Radiance of the sphere: intensity over its projected area.
+    let radiance_l = r1.rgb * f / (PI * r2s);
+    ls.pdf = p_sel * p_b / (2.0 * PI * omc);
+    ls.value = radiance_l / ls.pdf;
+    ls.ok = true;
+    return ls;
+}
+
+// The light-sampling pdf (solid angle) at x of the sphere (c, r) of entry
+// i, bulb weight p_b, given the sum of weights at x; 0 where light sampling
+// treats it as a point (then a ray that meets it adds nothing).
+fn sphere_light_pdf(i: u32, x: vec3<f32>, w_sum: f32, c: vec3<f32>, r: f32, p_b: f32) -> f32 {
+    let v = c - x;
+    let d2 = dot(v, v);
+    let r2s = r * r;
+    let omc = select(0.0, cone_one_minus_cos(d2, r2s), d2 > r2s && r > 0.0);
+    if (omc < POINT_CONE || w_sum <= 0.0) {
+        return 0.0;
+    }
+    return light_weight(i, x) / w_sum * p_b / (2.0 * PI * omc);
+}
+
+// Light from the lights' spheres a ray (o, d) passes before distance tmax,
+// each weighted against light sampling at o (prev_pdf: the BSDF's pdf of
+// d, 0 for the camera or a delta event; w_sum: the weights' sum at o).
+fn spheres_seen(o: vec3<f32>, d: vec3<f32>, tmax: f32, prev_pdf: f32, w_sum: f32) -> vec3<f32> {
+    var c_out = vec3<f32>(0.0);
+    for (var i = 0u; i < light_count(); i++) {
+        let kind = light_kind(i);
+        if (kind == 3u) {
+            continue;
+        }
+        let r0 = light_row(i, 0u);
+        let r1 = light_row(i, 1u);
+        if (kind == 2u) {
+            if (sphere_hit(o, d, r0.xyz, r0.w) >= tmax && dot(r0.xyz - o, r0.xyz - o) > r0.w * r0.w) {
+                continue;
+            }
+            let r2 = light_row(i, 2u);
+            let first = g.lights.y + bitcast<u32>(r2.x);
+            let nb = bitcast<u32>(r2.y);
+            let rb = r2.z;
+            if (rb <= 0.0) {
+                continue;
+            }
+            var bw = -1.0;
+            for (var k = 0u; k < nb; k++) {
+                let c = data[first + k].xyz;
+                if (sphere_hit(o, d, c, rb) >= tmax) {
+                    continue;
+                }
+                var wgt = 1.0;
+                if (prev_pdf > 0.0) {
+                    if (bw < 0.0) {
+                        bw = bulb_weight_sum(i, o);
+                    }
+                    let pl = sphere_light_pdf(i, o, w_sum, c, rb, bulb_weight(c, o, rb) / bw);
+                    if (pl <= 0.0) {
+                        continue;
+                    }
+                    wgt = power_heuristic(prev_pdf, pl);
+                }
+                c_out += r1.rgb / (PI * rb * rb) * wgt;
+            }
+            continue;
+        }
+        let r = r0.w;
+        if (r <= 0.0 || sphere_hit(o, d, r0.xyz, r) >= tmax) {
+            continue;
+        }
+        let f = spot_at(i, r0.xyz, o);
+        if (f <= 0.0) {
+            continue;
+        }
+        var wgt = 1.0;
+        if (prev_pdf > 0.0) {
+            let pl = sphere_light_pdf(i, o, w_sum, r0.xyz, r, 1.0);
+            if (pl <= 0.0) {
+                continue;
+            }
+            wgt = power_heuristic(prev_pdf, pl);
+        }
+        c_out += r1.rgb * f / (PI * r * r) * wgt;
+    }
+    return c_out;
+}
+
+// The light-sampling pdf (solid angle) at x of the point a ray (from x,
+// direction d) met at distance t on emitting entry i, its geometric normal
+// ng.
+fn emitter_pdf(i: u32, x: vec3<f32>, w_sum: f32, d: vec3<f32>, t: f32, ng: vec3<f32>) -> f32 {
+    let cl = abs(dot(ng, d));
+    if (w_sum <= 0.0 || cl < 1e-6) {
+        return 0.0;
+    }
+    let area = light_row(i, 2u).z;
+    return light_weight(i, x) / w_sum * t * t / (area * cl);
+}
+
 // ── Paths ──────────────────────────────────────────────────────────────
 
 var<private> radiance: vec3<f32>;
+// What of `radiance` is lights' spheres seen directly by the camera.
+var<private> direct_light: vec3<f32>;
 
 // Add a contribution reached after `bounces` scattering events. Light
 // after two or more (indirect light) is clamped in luminance, which is
@@ -743,6 +1117,8 @@ struct HitInfo {
     n: vec3<f32>,
     ng: vec3<f32>,
     s: Surface,
+    // 1 + the light-table entry of the part hit, if it emits (0 if not).
+    emitter: u32,
 };
 
 fn ground_surface() -> Surface {
@@ -792,6 +1168,7 @@ fn find_hit(o: vec3<f32>, d: vec3<f32>) -> HitInfo {
     h.kind = 1u;
     h.t = hit.t;
     let inst = instances[hit.inst];
+    h.emitter = inst.info.z;
     let tri = tris[hit.tri];
     let m = materials[inst.info.y];
     let w0 = 1.0 - hit.u - hit.v;
@@ -801,7 +1178,7 @@ fn find_hit(o: vec3<f32>, d: vec3<f32>) -> HitInfo {
     let i0 = bitcast<u32>(tri.p0.w);
     let i1 = bitcast<u32>(tri.e1.w);
     let i2 = bitcast<u32>(tri.e2.w);
-    let nm = normals[i0].xyz * w0 + normals[i1].xyz * hit.u + normals[i2].xyz * hit.v;
+    let nm = data[i0].xyz * w0 + data[i1].xyz * hit.u + data[i2].xyz * hit.v;
     h.n = normalize((inst.to_world * vec4<f32>(nm, 0.0)).xyz);
     h.s = surface_at(m, pm, inst.to_world);
     // Seen through a cut: the inside of a closed part. Shade it as the cap
@@ -823,6 +1200,7 @@ fn find_hit(o: vec3<f32>, d: vec3<f32>) -> HitInfo {
             h.s.ior = 1.0;
             h.s.clearcoat = 0.0;
             h.s.emission = vec3<f32>(0.0);
+            h.emitter = 0u;
         }
     }
     return h;
@@ -895,10 +1273,16 @@ fn portal_pdf(o: vec3<f32>, d: vec3<f32>) -> f32 {
 // (plain path tracing finds it only by rare paths, which the clamp on
 // indirect light mostly removed anyway). w: 1 if the ray crossed glass.
 fn sun_shadow(o_in: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
-    if (ground_hit(o_in, d) < INF) {
+    return shadow_to(o_in, d, INF);
+}
+
+// As `sun_shadow`, for light that comes from distance `tmax` along d (a
+// lamp): only what lies before it casts shadow.
+fn shadow_to(o_in: vec3<f32>, d: vec3<f32>, tmax: f32) -> vec4<f32> {
+    if (ground_hit(o_in, d) < tmax) {
         return vec4<f32>(0.0);
     }
-    if (trace_scene(o_in, d, INF, true).inst == 0xffffffffu) {
+    if (trace_scene(o_in, d, tmax, true).inst == 0xffffffffu) {
         return vec4<f32>(1.0, 1.0, 1.0, 0.0);
     }
     if ((g.params.z & 64u) == 0u) {
@@ -907,11 +1291,13 @@ fn sun_shadow(o_in: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     }
     var o = o_in;
     var t = vec3<f32>(1.0);
+    var left = tmax;
     for (var k = 0u; k < 16u; k++) {
         let h = find_hit(o, d);
-        if (h.kind == 0u) {
+        if (h.kind == 0u || h.t >= left) {
             return vec4<f32>(t, 1.0);
         }
+        left -= h.t;
         let tr = h.s.transmission * (1.0 - h.s.metallic);
         if (h.kind == 2u || tr <= 0.0) {
             return vec4<f32>(0.0);
@@ -1041,11 +1427,26 @@ fn trace_path(px: vec2<f32>) {
     // through glass.
     var armed = false;
     var through_glass = false;
+    // The sum of the light table's weights where the BSDF sample that made
+    // this ray was drawn (for weighting a light the ray meets).
+    var prev_w = 0.0;
+    let lit = light_count() > 0u;
     let max_bounces = g.params.y;
     for (var bounce = 0u; bounce <= max_bounces; bounce++) {
         let h = find_hit(o, d);
         if (bounce == 0u && (g.params.z & 8u) != 0u) {
             record_aux(o, d, h);
+        }
+        if (lit && !through_glass) {
+            // The lights' spheres in front of what the ray hit. Seen at the
+            // end of a chain of refractions from a surface that sampled the
+            // lights, they were counted by its shadow ray (as for the sun).
+            let t_end = select(h.t, INF, h.kind == 0u);
+            let seen = throughput * spheres_seen(o, d, t_end, prev_pdf, prev_w);
+            add(seen, bounce);
+            if (bounce == 0u) {
+                direct_light += max(seen, vec3<f32>(0.0));
+            }
         }
         if (h.kind == 0u) {
             var c = dome(d);
@@ -1083,7 +1484,19 @@ fn trace_path(px: vec2<f32>) {
         if (dot(ns, ngo) <= 0.0) {
             ns = ngo;
         }
-        add(throughput * s.emission, bounce);
+        if (h.emitter > 0u) {
+            // An emitting part, also sampled directly: weighted (see
+            // `spheres_seen` for the chain through glass).
+            if (!through_glass) {
+                var wgt = 1.0;
+                if (prev_pdf > 0.0) {
+                    wgt = power_heuristic(prev_pdf, emitter_pdf(h.emitter - 1u, o, prev_w, d, h.t, ng));
+                }
+                add(throughput * s.emission * wgt, bounce);
+            }
+        } else {
+            add(throughput * s.emission, bounce);
+        }
         if (bounce == max_bounces) {
             return;
         }
@@ -1198,6 +1611,28 @@ fn trace_path(px: vec2<f32>) {
                     }
                 }
             }
+            // Next-event estimation of the lights and emitting parts. Shadow
+            // rays stop at every part (a lamp's own housing included) and
+            // pass through glass, tinted, as the sun's do.
+            prev_w = 0.0;
+            if (lit) {
+                let wsum = light_weight_sum(origin);
+                prev_w = wsum;
+                if (wsum > 0.0) {
+                    let ls = sample_light(origin, wsum);
+                    if (ls.ok && dot(ls.wl, ngo) > 0.0 && dot(ls.wl, ns) > 0.0) {
+                        let sh = shadow_to(origin, ls.wl, ls.tmax);
+                        if (any(sh.rgb > vec3<f32>(0.0))) {
+                            let e = eval_lobes(lobes, vl, to_local(lobes, ls.wl));
+                            var wgt = 1.0;
+                            if (ls.pdf > 0.0 && sh.w == 0.0) {
+                                wgt = power_heuristic(ls.pdf, e.w);
+                            }
+                            add(throughput * e.rgb * sh.rgb * ls.value * wgt, bounce + 1u);
+                        }
+                    }
+                }
+            }
             let smp = sample_lobes(lobes, vl);
             if (smp.w == 0.0) {
                 return;
@@ -1265,16 +1700,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var a0 = vec4<f32>(0.0);
     var a1 = vec4<f32>(0.0);
     var a2 = vec4<f32>(0.0);
+    var a3 = vec4<f32>(0.0);
     if (guides) {
-        a0 = aux[3u * pixel];
-        a1 = aux[3u * pixel + 1u];
-        a2 = aux[3u * pixel + 2u];
+        a0 = aux[4u * pixel];
+        a1 = aux[4u * pixel + 1u];
+        a2 = aux[4u * pixel + 2u];
+        a3 = aux[4u * pixel + 3u];
     }
     let seed = pcg(g.params.x);
     for (var k = 0u; k < g.size.w; k++) {
         let sample = g.size.z + k;
         rng = pcg(pixel ^ pcg(sample ^ seed));
         radiance = vec3<f32>(0.0);
+        direct_light = vec3<f32>(0.0);
         aux_albedo = vec3<f32>(1.0);
         aux_normal = vec3<f32>(0.0);
         aux_pos = vec3<f32>(0.0);
@@ -1287,16 +1725,19 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let r = select(vec3<f32>(0.0), radiance, ok);
         sum += vec4<f32>(r, 1.0);
         if (guides) {
-            let l = lum(r);
+            let dl = select(vec3<f32>(0.0), min(direct_light, r), ok);
+            let l = lum(r - dl);
             a0 += vec4<f32>(aux_albedo, l * l);
             a1 += vec4<f32>(aux_normal, aux_hit);
             a2 += vec4<f32>(aux_pos * aux_hit, aux_fp * aux_hit);
+            a3 += vec4<f32>(dl, 0.0);
         }
     }
     accum[pixel] = sum;
     if (guides) {
-        aux[3u * pixel] = a0;
-        aux[3u * pixel + 1u] = a1;
-        aux[3u * pixel + 2u] = a2;
+        aux[4u * pixel] = a0;
+        aux[4u * pixel + 1u] = a1;
+        aux[4u * pixel + 2u] = a2;
+        aux[4u * pixel + 3u] = a3;
     }
 }

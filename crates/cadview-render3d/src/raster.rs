@@ -36,8 +36,8 @@
 
 use crate::{Gpu, Progress, Quality, Render3dError, Renderer3d, Target, TARGET_FORMAT};
 use cadview_core::scene3d::{
-    ao_rotation, mat_inverse, mat_mul, specular_exponent, srgb_to_linear, Frame3d, Mat4,
-    RenderMesh, MAX_CLIP_PLANES,
+    ao_rotation, mat_inverse, mat_mul, specular_exponent, srgb_to_linear, working_glow, Frame3d,
+    Mat4, RenderMesh, MAX_CLIP_PLANES,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,7 +52,7 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusSt
 const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
 /// Byte size of one item in the storage buffer (two matrices, three vec4s).
-const ITEM_SIZE: usize = 176;
+const ITEM_SIZE: usize = 192;
 /// Byte size of the globals block.
 const GLOBALS_SIZE: usize = 2 * 64 + 6 * 16 + 4 * 16 + 5 * 16;
 /// Byte size of the ambient-occlusion block.
@@ -616,6 +616,13 @@ fn pack(frame: &Frame3d<'_>) -> Packed {
                 ],
             );
             push_f32(&mut p.items, &rgb_w(it.section_color, 0.0));
+            push_f32(
+                &mut p.items,
+                &match working_glow(&mat) {
+                    Some(c) => rgb_w(c, 1.0),
+                    None => [0.0; 4],
+                },
+            );
             debug_assert_eq!(p.items.len() - start, ITEM_SIZE);
             let m = it.mesh;
             for [a, b] in &it.edges {

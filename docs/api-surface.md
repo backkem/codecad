@@ -1016,15 +1016,17 @@ cad.render({
   view: "iso", ground: true, out: "renders/shelf.png",
   quality: "presentation", spp: 1024, seed: 0,  // same scene, spp and seed: same bytes
   materials: mat.option(),     // { attr: "material", map: { oak: { color, roughness, pattern }, ... }, default? }
-  environment: "studio",       // "studio" | "sky" | { preset, zenith, horizon, ground, intensity, sweep, sun: { direction, frame, angle, irradiance, color } | false }
+  environment: "studio",       // "studio" | "sky" | "dusk" | "night" | { preset, zenith, horizon, ground, intensity, sweep, haze, sun: { direction, frame, angle, irradiance, color } | false }
   exposure: 0,                 // stops
   denoise: true,               // edge-aware denoiser (default); false: the raw estimate
   portals: [{ origin: [0, 3300, 900], u: [0, 1600, 0], v: [0, 0, 1200] }],  // openings the sky lights an interior through
+  lights: [                    // lamps (see "Lights" below)
+    { kind: "point", position: [0, -100, 1830], power: 250, radius: 10, color: "#ffb46b" },
+    { kind: "spot", position: [0, 0, 3000], direction: [0, 0, -1], angle: 40, blend: 0.15, power: 400 },
+    { kind: "string", path: [[0, 0, 2300], [2500, 0, 2300]], spacing: 200, sag: 120, powerPerBulb: 5 },
+  ],
 })
-// -> { ..., quality: "presentation", samples, denoised, trace: | "sky" | { preset, zenith, horizon, ground, intensity, sun: { direction, frame, angle, irradiance, color } | false }
-  exposure: 0,                 // stops
-})
-// -> { ..., quality: "presentation", samples, trace: { passes, triangles, bvhMs, uploadMs, traceMs, pngMs, ... } }
+// -> { ..., quality: "presentation", samples, denoised, trace: { passes, triangles, bvhMs, uploadMs, traceMs, pngMs, ... } }
 ```
 
 `materials` works like `colorBy`: the values of one attribute map to
@@ -1033,7 +1035,9 @@ numbers (`color`, `metallic`, `roughness`, `transmission`, `ior`,
 for wood grain, `brushed` for streaks along an axis or, `circular`, about
 it; `axis` is "long", "short", "symmetry" or a vector in the part's
 frame). The core knows no material names. The working render uses only
-`color`, `metallic` and `roughness` from it.
+`color`, `metallic` and `roughness` from it, and draws a part with
+`emission` in the emission's hue at full brightness, so lamps read as lit
+in the app's 3D view.
 
 A placed camera replaces the named view in both qualities:
 `camera: { eye: [x, y, z], target: [x, y, z], fov: 30 }` (mm, vertical
@@ -1057,6 +1061,51 @@ corner and two perpendicular edges): the tracer samples the dome through
 them directly, which an interior lit through windows needs to converge;
 the result is the same. Shadow rays from the sun pass through glass
 (attenuated, not bent).
+
+#### Lights, dusk and night
+
+Light levels are in real units. The renderer's irradiance unit is 32 000
+lux (`scene3d::LUX` is 1/32 000): the "sky" preset gives a level surface
+about 110 000 lux, a clear summer noon, at exposure 0. Lamps are given in
+lumens and so sit in their true proportion to daylight; a scene lit by
+them wants the exposure a camera would: about +7.5 stops for "dusk" (a
+low warm sun from the west, about 500 lux on a level surface) and +10 to
++12 for "night" (a near-black sky and the full moon, 0.3 lux on a surface
+facing it, as the environment's `sun`). The "studio" and "sky" presets
+are unchanged.
+
+`lights` (up to 128) are spheres that glow:
+
+| key | point | spot | string |
+|-----|-------|------|--------|
+| `position` | centre | centre | |
+| `direction`, `angle`, `blend` | | axis (default straight down), full cone angle in degrees (default 60), the outer share of the half-angle that fades (default 0.15) | |
+| `path`, `spacing`, `sag` | | | a polyline, a bulb every `spacing` mm along it from its start, each segment drooping `sag` mm at its middle |
+| `power` | lumens | lumens, all inside the cone | (`powerPerBulb`, lumens) |
+| `radius` | mm, default 10 | default 10 | each bulb's, default 6 |
+| `color` | sRGB, default white; only its hue counts (scaled to luminance 1, so `power` alone sets the brightness) | | |
+
+A string is one light however many bulbs it has (8192 over all strings).
+The tracer samples the lights directly at every surface (next-event
+estimation): it picks a light with a probability proportional to the
+irradiance it could give there (power over distance squared), a string's
+bulb the same way, then a direction toward its sphere, weighted against the
+surface's own sampling by the power heuristic. Parts with `emission` are
+sampled directly too (by area, up to 128 such parts), so a glowing part
+lights its surroundings instead of only being seen.
+
+Shadows are cast by every part, the fixture a lamp sits in included: a
+lamp inside a lantern or a bollard head lights only through its openings
+and glazing. Shadow rays pass through glass (`transmission`), tinted and
+reduced by Fresnel reflection at each face, not bent. A lamp whose sphere
+pokes through a wall is partly shadowed, not black. A light's sphere is seen
+by the camera and in reflections (a bright ball the size of the bulb) but
+stops no rays. The denoiser leaves light seen directly alone, so a bulb a
+pixel wide stays a point. The working render ignores `lights`.
+
+Example 13 (`examples/3d/13-garden-night.js`) lights the play tower with a
+wall lantern, path bollards, fairy lights and a fire bowl, at dusk and at
+night.
 
 ### Prebaked scenes: `cad.bake3d`
 

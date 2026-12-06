@@ -240,3 +240,25 @@ as a 2D PNG and a PDF (`target/3d-views/`).
 [JS source](12-projected-views.js)
 
 ![Projected views of a pillow block](12-projected-views.png)
+
+## 13 - The play tower at dusk and at night
+
+The play tower of 11 in a garden after dark, lit by its own fixtures: a
+wall lantern on the front post (a lamp inside a box glazed on three sides),
+three path bollards toward the stairs (a lamp inside a band of frosted glass
+under a cap), a string of fairy lights under the swing beam (one light
+entry, a bulb every 200 mm) and a fire bowl whose embers glow (`emission`).
+The lamps are `lights` in lumens; the tracer samples each of them, each
+bulb and the embers directly, and the housings cast shadow, so the lamps
+light only through their glass. Two looks of the same model from a standing
+eye height: the "dusk" environment at exposure +7.5 (the lamps barely show
+yet) and the "night" environment at +12 (dark sky, moonlight). The script
+checks that every lamp sits inside its fixture. The picture is the working
+render (the embers show in their glow colour); the
+isometric view at night is the presentation render.
+
+[JS source](13-garden-night.js)
+
+![Play tower at dusk](13-garden-night-dusk.png)
+
+![Play tower at night](13-garden-night-night.png)

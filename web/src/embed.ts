@@ -368,7 +368,7 @@ class CodecadViewer extends HTMLElement {
   private async loadScene(url: string | null) {
     if (!url) return;
     this.hint.textContent =
-      "drag to orbit · right-drag to pan · scroll to zoom";
+      "drag to orbit · right- or shift-drag to pan · scroll to zoom";
     this.loadingEl.style.display = "flex";
     if (!(await hasWebGpu())) {
       this.showError(NO_WEBGPU_3D);

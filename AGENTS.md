@@ -125,7 +125,8 @@ crates/
                               #   and sharp edges at a crease angle), build_frame
                               #   (silhouettes per view), reference shade + tone curve;
                               #   presentation: physical Material + Pattern (wood
-                              #   bands, brushed), Environment (dome + Sun), exposure
+                              #   bands, brushed), Environment (dome + Sun), exposure,
+                              #   Light (point, spot, string of bulbs; lumens, LUX)
       src/solid/              # 3D parts (docs/3d-design.md)
         part.rs               #   Part (a placed definition + attrs), p_/d_ ids,
                               #   placement maths
@@ -763,7 +764,7 @@ same scene and camera: working (shaded raster with edges and outlines,
 ambient occlusion, an optional ground, clip planes for cutaways) and
 presentation (a progressive path tracer on plain compute shaders:
 `quality: "presentation"`, `spp`, `seed`, `materials`, `environment`,
-`exposure` in `cad.render`; design §9, ladder 3D5a). The same scene,
+`exposure`, `lights` in `cad.render`; design §9, ladder 3D5a). The same scene,
 samples and seed give the same bytes. Named materials live in scripts
 (`examples/3d/lib/materials.js`), never in Rust.
 

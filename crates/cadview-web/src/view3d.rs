@@ -875,30 +875,65 @@ fn orbit(cam: &mut Camera3d, dyaw: f64, dpitch: f64) {
     cam.pitch = (cam.pitch + dpitch).clamp(-lim, lim);
 }
 
+/// Move the camera's target by a drag of `dx`, `dy` CSS pixels, so the
+/// point under the pointer stays under it (at the target's depth).
+fn pan(cam: &mut Camera3d, dx: f64, dy: f64, height_px: f64, dpr: f64) {
+    // World units per CSS pixel at the target's depth.
+    let k = 2.0 * cam.half_height() / height_px.max(1.0) * dpr;
+    let (r, u) = (cam.right(), cam.up());
+    cam.target = cam.target + r.scale(-dx * k) + u.scale(dy * k);
+}
+
+/// Mouse, pen and touch input on the 3D canvas. One pointer: drag orbits;
+/// right or middle drag, or a drag with Shift or Ctrl held (Ctrl-click is
+/// the secondary click on a Mac without a right button), pans. Two touch
+/// points: moving them together pans, pinching zooms. The wheel zooms in
+/// proportion to how far it turned, so a trackpad's many small steps zoom
+/// smoothly instead of 10 % each.
 fn attach_input(canvas: &HtmlCanvasElement, view: Rc<RefCell<View3d>>, schedule: Rc<dyn Fn()>) {
     #[derive(Default)]
     struct Drag {
-        down: bool,
+        /// Pointers that are down: id and last position in CSS pixels.
+        pointers: Vec<(i32, f64, f64)>,
         pan: bool,
-        x: f64,
-        y: f64,
     }
     let drag = Rc::new(RefCell::new(Drag::default()));
     let target = canvas.clone();
+    // Touch drags go to the view, not to page scrolling and zooming (which
+    // would also cancel the pointer after a few pixels).
+    if let Ok(style) = js_sys::Reflect::get(canvas, &"style".into()) {
+        let _ = js_sys::Reflect::set(&style, &"touchAction".into(), &"none".into());
+    }
     {
         let drag = drag.clone();
         let canvas = canvas.clone();
         let cb =
             Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |e: web_sys::PointerEvent| {
                 let mut d = drag.borrow_mut();
-                d.down = true;
-                d.pan = e.button() != 0 || e.shift_key();
-                d.x = e.offset_x() as f64;
-                d.y = e.offset_y() as f64;
-                let _ = canvas.set_pointer_capture(e.pointer_id());
+                let (id, x, y) = (e.pointer_id(), e.offset_x() as f64, e.offset_y() as f64);
+                d.pointers.retain(|p| p.0 != id);
+                d.pointers.push((id, x, y));
+                if d.pointers.len() == 1 {
+                    d.pan = e.button() != 0 || e.shift_key() || e.ctrl_key();
+                }
+                let _ = canvas.set_pointer_capture(id);
             });
         target
             .add_event_listener_with_callback("pointerdown", cb.as_ref().unchecked_ref())
+            .unwrap();
+        cb.forget();
+    }
+    {
+        // A middle press would otherwise start the browser's autoscroll
+        // (Chrome on Windows) and scroll a page that holds the view while it
+        // pans.
+        let cb = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |e: web_sys::MouseEvent| {
+            if e.button() == 1 {
+                e.prevent_default();
+            }
+        });
+        target
+            .add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref())
             .unwrap();
         cb.forget();
     }
@@ -909,26 +944,45 @@ fn attach_input(canvas: &HtmlCanvasElement, view: Rc<RefCell<View3d>>, schedule:
         let cb =
             Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |e: web_sys::PointerEvent| {
                 let mut d = drag.borrow_mut();
-                if !d.down {
+                let id = e.pointer_id();
+                let Some(i) = d.pointers.iter().position(|p| p.0 == id) else {
                     return;
-                }
+                };
                 let (x, y) = (e.offset_x() as f64, e.offset_y() as f64);
-                let (dx, dy) = (x - d.x, y - d.y);
-                d.x = x;
-                d.y = y;
-                let pan = d.pan;
+                let before = d.pointers.clone();
+                d.pointers[i] = (id, x, y);
+                // Two or more points: the first two pan and pinch.
+                let pinch = if before.len() >= 2 {
+                    if i > 1 {
+                        return;
+                    }
+                    let mid =
+                        |p: &[(i32, f64, f64)]| ((p[0].1 + p[1].1) / 2.0, (p[0].2 + p[1].2) / 2.0);
+                    let span = |p: &[(i32, f64, f64)]| (p[0].1 - p[1].1).hypot(p[0].2 - p[1].2);
+                    let (m0, m1) = (mid(&before), mid(&d.pointers));
+                    let (s0, s1) = (span(&before), span(&d.pointers));
+                    Some((
+                        m1.0 - m0.0,
+                        m1.1 - m0.1,
+                        if s1 > 1.0 { s0 / s1 } else { 1.0 },
+                    ))
+                } else {
+                    None
+                };
+                let (dx, dy) = (x - before[i].1, y - before[i].2);
+                let pan_drag = d.pan;
                 drop(d);
                 let mut v = view.borrow_mut();
-                let h = (v.config.height as f64).max(1.0);
+                let h = v.config.height as f64;
                 let dpr = web_sys::window().unwrap().device_pixel_ratio();
                 if let Some(cam) = v.camera.as_mut() {
-                    if pan {
-                        // World units per CSS pixel at the target's depth.
-                        let k = 2.0 * cam.half_height() / h * dpr;
-                        let (r, u) = (cam.right(), cam.up());
-                        cam.target = cam.target + r.scale(-dx * k) + u.scale(dy * k);
-                    } else {
-                        orbit(cam, -dx * 0.008, dy * 0.008);
+                    match pinch {
+                        Some((mx, my, zoom)) => {
+                            pan(cam, mx, my, h, dpr);
+                            cam.distance = (cam.distance * zoom).max(1e-6);
+                        }
+                        None if pan_drag => pan(cam, dx, dy, h, dpr),
+                        None => orbit(cam, -dx * 0.008, dy * 0.008),
                     }
                 }
                 v.last_input = now_ms();
@@ -943,8 +997,15 @@ fn attach_input(canvas: &HtmlCanvasElement, view: Rc<RefCell<View3d>>, schedule:
     for name in ["pointerup", "pointercancel"] {
         let drag = drag.clone();
         let cb =
-            Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |_e: web_sys::PointerEvent| {
-                drag.borrow_mut().down = false;
+            Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |e: web_sys::PointerEvent| {
+                let mut d = drag.borrow_mut();
+                let n = d.pointers.len();
+                d.pointers.retain(|p| p.0 != e.pointer_id());
+                // The finger left after a pinch keeps panning rather than
+                // starting to orbit.
+                if n >= 2 {
+                    d.pan = true;
+                }
             });
         target
             .add_event_listener_with_callback(name, cb.as_ref().unchecked_ref())
@@ -963,7 +1024,14 @@ fn attach_input(canvas: &HtmlCanvasElement, view: Rc<RefCell<View3d>>, schedule:
     {
         let cb = Closure::<dyn FnMut(web_sys::WheelEvent)>::new(move |e: web_sys::WheelEvent| {
             e.prevent_default();
-            let factor = if e.delta_y() < 0.0 { 1.0 / 1.1 } else { 1.1 };
+            // Pixels: one mouse wheel notch is about 100 and zooms by about
+            // 10 %. Lines (Firefox) and pages are scaled to match.
+            let px = match e.delta_mode() {
+                web_sys::WheelEvent::DOM_DELTA_LINE => e.delta_y() * 33.0,
+                web_sys::WheelEvent::DOM_DELTA_PAGE => e.delta_y() * 800.0,
+                _ => e.delta_y(),
+            };
+            let factor = (px.clamp(-300.0, 300.0) * 0.00095).exp();
             let mut v = view.borrow_mut();
             if let Some(cam) = v.camera.as_mut() {
                 cam.distance = (cam.distance * factor).max(1e-6);

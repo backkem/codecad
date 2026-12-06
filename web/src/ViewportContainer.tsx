@@ -291,6 +291,12 @@ function View3d({ sessionId, baked }: { sessionId: string; baked: boolean }) {
               }
             }}
           />
+          <span
+            className="view-hint"
+            title="Drag to orbit. Right-drag, middle-drag or Shift-drag (Ctrl-drag on a Mac trackpad) to pan. Wheel or pinch to zoom. On a touch screen, drag with two fingers to pan."
+          >
+            Drag: orbit · Right/Shift-drag: pan · Wheel: zoom
+          </span>
         </div>
       )}
       {stats && quality === "presentation" && !error && (

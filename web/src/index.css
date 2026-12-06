@@ -573,6 +573,15 @@ body {
   color: var(--text);
 }
 
+.segmented button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.segmented button:disabled:hover {
+  color: var(--muted);
+}
+
 .segmented button.active {
   color: var(--text);
   background: rgba(255, 255, 255, 0.06);

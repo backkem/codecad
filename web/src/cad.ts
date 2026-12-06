@@ -75,8 +75,14 @@ export interface View3dCommand {
   traceScale?: 1 | 2;
   /** Presentation: the denoiser (default on, as in `cad.render`). */
   denoise?: boolean;
-  /** Render options to change (colours, materials, light, ...). */
+  /**
+   * Render options to change (colours, materials, light, ...). The
+   * session remembers its `materials`, `environment` and `ground` (sending
+   * one shows colour; null forgets it), so a view started again shows them.
+   */
   options?: RenderOptions;
+  /** Show the remembered colour options (true) or plain grey (false). */
+  colours?: boolean;
 }
 
 /** What `cad.view3d.stats(key)` reports. */
@@ -117,6 +123,8 @@ export interface View3dStats {
     target: [number, number, number];
     projection: string;
   } | null;
+  /** The colour look: whether it shows, and whether there is any to show. */
+  colours: { on: boolean; available: boolean };
   error: string | null;
 }
 

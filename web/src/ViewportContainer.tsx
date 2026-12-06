@@ -217,6 +217,8 @@ function View3d({ sessionId, baked }: { sessionId: string; baked: boolean }) {
     }
   };
 
+  // The colour look as the view reports it (read again after a click).
+  const colours = stats?.colours ?? { on: false, available: false };
   const error = message ?? stats?.error ?? null;
   return (
     <>
@@ -268,6 +270,27 @@ function View3d({ sessionId, baked }: { sessionId: string; baked: boolean }) {
           >
             Fit
           </button>
+          <Segmented
+            value={colours.on ? "colour" : "grey"}
+            options={[
+              ["colour", "Colour"],
+              ["grey", "Grey"],
+            ]}
+            disabled={colours.available ? [] : ["colour"]}
+            title={
+              colours.available
+                ? undefined
+                : "No materials, environment or ground sent to this view yet"
+            }
+            onChange={(v) => {
+              command({ colours: v === "colour" });
+              try {
+                setStats(cad.view3d.stats(keyRef.current));
+              } catch {
+                // The view stopped meanwhile
+              }
+            }}
+          />
         </div>
       )}
       {stats && quality === "presentation" && !error && (
@@ -285,13 +308,17 @@ function Segmented<T extends string>({
   value,
   options,
   onChange,
+  disabled = [],
+  title,
 }: {
   value: T;
   options: readonly (readonly [T, string])[];
   onChange: (v: T) => void;
+  disabled?: readonly T[];
+  title?: string;
 }) {
   return (
-    <div className="segmented" role="radiogroup">
+    <div className="segmented" role="radiogroup" title={title}>
       {options.map(([v, label]) => (
         <button
           key={v}
@@ -299,6 +326,7 @@ function Segmented<T extends string>({
           role="radio"
           aria-checked={v === value}
           className={v === value ? "active" : ""}
+          disabled={disabled.includes(v)}
           onClick={() => onChange(v)}
         >
           {label}

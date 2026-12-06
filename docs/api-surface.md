@@ -1100,12 +1100,21 @@ The 3D view, for a page's own canvas (the app's 2D/3D switch uses it):
 | Method | Description |
 |--------|-------------|
 | `cad.view3d.start(canvas, sessionId, opts)` | Show a session's parts. `opts`: 3D `cad.render` options plus `quality` ("working" \| "presentation") and `spp`. Returns a key. WebGPU only. |
-| `cad.view3d.command(key, cmd)` | `{quality, view, projection, fit: true, orbit: [yaw, pitch], spp, traceScale: 1 \| 2, denoise, options}` |
+| `cad.view3d.command(key, cmd)` | `{quality, view, projection, fit: true, orbit: [yaw, pitch], spp, traceScale: 1 \| 2, denoise, options, colours}`. `colours`: true shows the session's remembered colour options, false the plain grey look. |
 | `cad.view3d.stats(key)` | Frames drawn, samples and target, timings, camera, errors. |
 | `cad.view3d.stop(key)` | Stop it. |
 | `cad.view3d.devices()` | GPU devices the page created (one is expected). |
 | `cad.sessions.loadBake(id, bytes, adopt)` | Load a `.bake3d`; `adopt`: the session takes its parts. |
 | `cad.api.fetchBake(docId, opts?)` | The server's bake of a document (`GET /api/bake3d`). |
+
+The colour look belongs to the session, not to one view: the last
+`materials`, `environment` and `ground` sent through `start` or
+`command` are remembered (sending one turns colour on, null forgets it),
+so a view started again (the app's 2D/3D switch, another tab and back)
+shows them again. `colours: false` draws plain grey (over a bake's own
+materials too), `colours: true` brings the remembered options back; the
+app's 3D toolbar has the same Colour/Grey switch. `stats` reports
+`colours: {on, available}`.
 
 Where the 3D view gets geometry, in order: the page's kernel when loaded;
 a bake the session holds; in the app with a server, the server's bake of

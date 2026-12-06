@@ -118,8 +118,9 @@ struct View3d {
     /// Viewer options over the bake's (or the defaults).
     options: Value,
     scene: Option<Scene3d>,
-    /// What the scene was built from: (doc_rev, bake_rev, options rev).
-    built: Option<(u64, u64, u64)>,
+    /// What the scene was built from: (doc_rev, bake_rev, options rev,
+    /// the session's colour look rev).
+    built: Option<(u64, u64, u64, u64)>,
     options_rev: u64,
     spp: u32,
     /// The user set the sample target; do not adapt it.
@@ -239,6 +240,9 @@ pub fn start(canvas: HtmlCanvasElement, session_id: &str, key: &str, options: Va
             Some("presentation") => Quality::Presentation,
             _ => Quality::Working,
         };
+        // The colour options belong to the session (they outlive this view).
+        let mut options = options;
+        with_colours(&session_id, |c| c.take_from(&mut options));
         let spp = options
             .get("spp")
             .and_then(Value::as_u64)
@@ -375,6 +379,28 @@ fn merged(base: &Value, over: &Value) -> Value {
     out
 }
 
+/// Change a session's colour look (no-op for a session that is gone).
+fn with_colours(session_id: &str, f: impl FnOnce(&mut crate::session::View3dColours)) {
+    let mut reg = SESSIONS.lock().unwrap();
+    if let Some(s) = reg.sessions.get_mut(session_id) {
+        f(&mut s.colours);
+    }
+}
+
+/// (colour shows, there is colour to show) for a session's 3D view: its
+/// remembered colour options, or a bake's own when the page has no kernel.
+fn colour_state(session_id: &str) -> (bool, bool) {
+    let reg = SESSIONS.lock().unwrap();
+    let Some(s) = reg.sessions.get(session_id) else {
+        return (false, false);
+    };
+    let base = match &s.bake {
+        Some(b) if !crate::kernel::is_kernel(&s.doc.solids) => b.baked.options.clone(),
+        _ => Value::Null,
+    };
+    s.colours.state(&base)
+}
+
 impl View3d {
     /// One animation frame. Returns whether another one is needed.
     fn tick(&mut self) -> bool {
@@ -435,7 +461,12 @@ impl View3d {
             .get(&self.session_id)
             .ok_or_else(|| format!("session '{}' is gone", self.session_id))?;
         let bake_rev = session.bake.as_ref().map_or(0, |b| b.rev);
-        let stamp = (session.doc_rev, bake_rev, self.options_rev);
+        let stamp = (
+            session.doc_rev,
+            bake_rev,
+            self.options_rev,
+            session.colours.rev,
+        );
         if self.built == Some(stamp) && self.scene.is_some() {
             return Ok(());
         }
@@ -463,7 +494,8 @@ impl View3d {
                     .into(),
             );
         };
-        let opts = merged(&base, &self.options);
+        let mut opts = merged(&base, &self.options);
+        session.colours.apply(&mut opts);
         let built = cadview_core::solid::scene::parts_scene(doc, &opts, (w, h))?;
         drop(reg);
         self.denoise = opts.get("denoise").and_then(Value::as_bool).unwrap_or(true);
@@ -746,8 +778,14 @@ impl View3d {
             self.options_rev += 1;
         }
         if let Some(o) = c.get("options") {
-            self.options = render_options(&merged(&self.options, o));
+            let mut o = o.clone();
+            with_colours(&self.session_id, |c| c.take_from(&mut o));
+            self.options = render_options(&merged(&self.options, &o));
             self.options_rev += 1;
+        }
+        if let Some(on) = c.get("colours") {
+            let on = on.as_bool().ok_or("colours is true or false")?;
+            with_colours(&self.session_id, |c| c.set_on(on));
         }
         let aspect = self.config.width as f64 / self.config.height.max(1) as f64;
         if let Some(cam) = self.camera.as_mut() {
@@ -793,6 +831,7 @@ impl View3d {
             Some(t) => (t.samples(), self.spp),
             None => (0, self.spp),
         };
+        let (colours_on, colours_available) = colour_state(&self.session_id);
         let gpu = self.gpu.borrow();
         json!({
             "key": self.key,
@@ -824,6 +863,7 @@ impl View3d {
                 "target": [c.target.x, c.target.y, c.target.z],
                 "projection": match c.projection { Projection::Orthographic => "orthographic", Projection::Perspective => "perspective" },
             })),
+            "colours": { "on": colours_on, "available": colours_available },
             "error": s.error,
         })
     }

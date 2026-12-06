@@ -128,8 +128,10 @@ fn render_3d(
         denoise,
     };
     opts3.validate().map_err(|e| format!("render: {e}"))?;
+    let scene_start = Instant::now();
     let built = cadview_core::solid::scene::parts_scene(doc, a, opts3.pixel_size())
         .map_err(|e| format!("render: {e}"))?;
+    let scene_ms = scene_start.elapsed().as_secs_f64() * 1000.0;
     // A camera placed by the options is used as given.
     let opts3 = RenderOptions3d {
         fit: built.fit,
@@ -175,6 +177,7 @@ fn render_3d(
         "backend": "gpu",
         "bytes": rendered.png.len(),
         "ms": ms,
+        "sceneMs": r1(scene_ms),
         "mode": "3d",
         "quality": quality.as_str(),
         "parts": built.parts,

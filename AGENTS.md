@@ -195,6 +195,8 @@ crates/
       examples/noise.rs       # RMS noise of renders against a reference PNG
       examples/bake.rs        # a .bake3d -> PNG natively, no kernel (the browser
                               #   3D view's reference)
+      examples/profile.rs     # a .bake3d stage by stage: load, scene, frame,
+                              #   raster and tracer shots, what instances share
     cadview-web/              # wasm-bindgen target (browser renderer)
       src/main.rs             # entry points, module wiring
       src/session.rs          # SessionRegistry, DocumentSession, SESSIONS

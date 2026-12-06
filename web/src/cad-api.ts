@@ -615,6 +615,8 @@ export interface RenderResult {
   triangles?: number;
   chord?: number;
   kernel?: string;
+  /** 3D renders: of `ms`, building the scene from the parts (boxes, meshes, materials). */
+  sceneMs?: number;
   /** Presentation renders: samples per pixel reached, and where the time went (ms). */
   samples?: number;
   /** Presentation renders: whether the image was denoised. */

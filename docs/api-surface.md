@@ -1026,7 +1026,7 @@ cad.render({
     { kind: "string", path: [[0, 0, 2300], [2500, 0, 2300]], spacing: 200, sag: 120, powerPerBulb: 5 },
   ],
 })
-// -> { ..., quality: "presentation", samples, denoised, trace: { passes, triangles, bvhMs, uploadMs, traceMs, pngMs, ... } }
+// -> { ..., sceneMs, quality: "presentation", samples, denoised, trace: { passes, triangles, bvhMs, uploadMs, traceMs, pngMs, ... } }
 ```
 
 `materials` works like `colorBy`: the values of one attribute map to

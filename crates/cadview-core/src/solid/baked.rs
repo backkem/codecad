@@ -67,13 +67,16 @@ pub const COARSER_TRIES: u32 = 3;
 
 /// The render options that make a view's look rather than its geometry or
 /// camera: what [`Baked::keep_look_of`] carries from one bake to the next.
-pub const LOOK_KEYS: [&str; 6] = [
+pub const LOOK_KEYS: [&str; 9] = [
     "materials",
     "environment",
     "ground",
     "lights",
     "cards",
     "exposure",
+    "lods",
+    "lod",
+    "cull",
 ];
 
 /// What a prebaked scene answers when asked something it does not hold.

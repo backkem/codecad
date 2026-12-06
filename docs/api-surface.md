@@ -1261,8 +1261,9 @@ app's 3D toolbar has the same Colour/Grey switch. `stats` reports
 
 A bake loaded into a session that already holds one (the app fetching
 the server's bake again after a script ran) replaces its geometry, not
-its look: the `materials`, `environment`, `ground`, `lights`, `cards` and
-`exposure` the new bake does not set are kept from the one it replaces,
+its look: the `materials`, `environment`, `ground`, `lights`, `cards`,
+`exposure`, `lods`, `lod` and `cull` the new bake does not set are kept
+from the one it replaces,
 with their images. Solids whose meshes are the same in both keep their
 prepared meshes, so the view uploads only what changed.
 

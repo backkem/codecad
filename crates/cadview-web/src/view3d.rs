@@ -21,7 +21,9 @@
 //! about [`TRACE_BUDGET_MS`].
 
 use crate::session::{RepaintFn, SESSIONS};
-use cadview_core::scene3d::{build_frame, Camera3d, NamedView, Projection, Scene3d};
+use cadview_core::scene3d::{
+    build_frame_with, Camera3d, FrameStats, LodMemory, NamedView, Projection, Scene3d,
+};
 use cadview_core::Document;
 use cadview_render::context::{shared_local, SharedGpu};
 use cadview_render3d::raster::RasterRenderer;
@@ -112,6 +114,8 @@ struct Stats {
     scene_builds: u64,
     parts: usize,
     triangles: usize,
+    /// What levels of detail and culling did in the last raster frame.
+    lod: FrameStats,
     error: Option<String>,
 }
 
@@ -151,6 +155,9 @@ struct View3d {
     batch: u32,
     done: Arc<Mutex<Done>>,
     last_input: f64,
+    /// The levels of detail of the frame before, for hysteresis; cleared
+    /// with each new scene (its items are numbered anew).
+    lod_memory: LodMemory,
     stats: Stats,
 }
 
@@ -290,6 +297,7 @@ pub fn start(canvas: HtmlCanvasElement, session_id: &str, key: &str, options: Va
             batch: 1,
             done: Arc::new(Mutex::new(Done::default())),
             last_input: f64::NEG_INFINITY,
+            lod_memory: LodMemory::default(),
             stats: Stats {
                 started_at,
                 ..Default::default()
@@ -551,6 +559,7 @@ impl View3d {
         self.stats.scene_ms = now_ms() - t0;
         self.stats.scene_started_at = Some(t0);
         self.scene = Some(scene);
+        self.lod_memory = LodMemory::default();
         self.built = Some(stamp);
         Ok(())
     }
@@ -571,8 +580,9 @@ impl View3d {
             }
             &*s
         };
-        let mut frame = build_frame(scene, w, h);
+        let mut frame = build_frame_with(scene, w, h, Some(&mut self.lod_memory));
         frame.pixel_ratio = dpr;
+        self.stats.lod = frame.stats;
         let full = self.full.as_ref().expect("sized");
         let g = Gpu {
             device: &gpu.device,
@@ -691,8 +701,15 @@ impl View3d {
             .get_or_insert_with(|| PathTracer::new(&gpu.device));
         let denoise = self.denoise;
         let s = tracer.settings();
-        if s.spp != spp || s.denoise != denoise {
-            tracer.set_settings(TraceSettings { spp, denoise, ..s });
+        // Adaptive sampling as in `cad.render`.
+        let adaptive = cadview_render3d::trace::DEFAULT_ADAPTIVE;
+        if s.spp != spp || s.denoise != denoise || s.adaptive != adaptive {
+            tracer.set_settings(TraceSettings {
+                spp,
+                denoise,
+                adaptive,
+                ..s
+            });
         }
         let before = tracer.samples();
         let scene = {
@@ -703,7 +720,7 @@ impl View3d {
             }
             &*sc
         };
-        let mut frame = build_frame(scene, tw, th);
+        let mut frame = build_frame_with(scene, tw, th, Some(&mut self.lod_memory));
         frame.pixel_ratio = dpr / div as f64;
         let tex = if div > 1 {
             self.half.as_ref()
@@ -896,6 +913,15 @@ impl View3d {
             "sceneBuilds": s.scene_builds,
             "parts": s.parts,
             "triangles": s.triangles,
+            "lod": {
+                "items": s.lod.items,
+                "hiddenByLevels": s.lod.lod_hidden,
+                "outside": s.lod.outside,
+                "small": s.lod.small,
+                "coarser": s.lod.coarser,
+                "trianglesFull": s.lod.triangles_full,
+                "trianglesDrawn": s.lod.triangles_drawn,
+            },
             "width": self.config.width,
             "height": self.config.height,
             "adapter": gpu.adapter_name(),

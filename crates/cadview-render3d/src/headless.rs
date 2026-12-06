@@ -7,7 +7,7 @@ use crate::trace::{PathTracer, TraceSettings, TraceStats};
 use crate::{
     Gpu, Progress, Quality, Render3dError, RenderOptions3d, Renderer3d, Target, TARGET_FORMAT,
 };
-use cadview_core::scene3d::{build_frame, Background, Frame3d, Scene3d};
+use cadview_core::scene3d::{build_frame, Background, Frame3d, FrameStats, Scene3d};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -40,6 +40,9 @@ pub struct Rendered3d {
     pub ms: f64,
     /// Of that, PNG encoding.
     pub png_ms: f64,
+    /// What levels of detail and culling did (for the working render; the
+    /// presentation render traces every item at full detail).
+    pub frame: FrameStats,
     /// For a presentation render: samples, passes and where the time went.
     pub trace: Option<TraceStats>,
 }
@@ -223,6 +226,15 @@ pub fn render_rgba_stats(
     scene: &Scene3d,
     opts: &RenderOptions3d,
 ) -> Result<(RenderedRgba3d, Option<TraceStats>), Render3dError> {
+    render_rgba_all_stats(scene, opts).map(|(r, t, _)| (r, t))
+}
+
+/// [`render_rgba_stats`], and what the frame's levels of detail and
+/// culling did.
+pub fn render_rgba_all_stats(
+    scene: &Scene3d,
+    opts: &RenderOptions3d,
+) -> Result<(RenderedRgba3d, Option<TraceStats>, FrameStats), Render3dError> {
     opts.validate()?;
     let (width, height) = opts.pixel_size();
     let scene = prepare_scene(scene, opts);
@@ -251,6 +263,7 @@ pub fn render_rgba_stats(
             adapter,
         },
         stats,
+        frame.stats,
     ))
 }
 
@@ -449,7 +462,7 @@ fn caption_bar(label: &str, w: u32, h: u32) -> Result<cadview_render::RenderedRg
 /// Render `scene` to a PNG on the shared GPU device.
 pub fn render_png(scene: &Scene3d, opts: &RenderOptions3d) -> Result<Rendered3d, Render3dError> {
     let start = Instant::now();
-    let (r, trace) = render_rgba_stats(scene, opts)?;
+    let (r, trace, frame) = render_rgba_all_stats(scene, opts)?;
     let encode = Instant::now();
     let png = cadview_render::encode_png(&r.rgba, r.width, r.height).map_err(Render3dError::Gpu)?;
     Ok(Rendered3d {
@@ -460,5 +473,6 @@ pub fn render_png(scene: &Scene3d, opts: &RenderOptions3d) -> Result<Rendered3d,
         ms: start.elapsed().as_secs_f64() * 1000.0,
         png_ms: encode.elapsed().as_secs_f64() * 1000.0,
         trace,
+        frame,
     })
 }

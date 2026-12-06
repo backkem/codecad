@@ -128,6 +128,10 @@ crates/
                               #   bands, brushed), Environment (dome + Sun), exposure,
                               #   Light (point, spot, string of bulbs; lumens, LUX)
                               #   card_mesh / card_matrix (camera-facing cards)
+      src/lod.rs              # levels of detail and culling for the working
+                              #   render: MeshLods (vertex clustering or kernel
+                              #   tessellation), pick_level, LodGroup (authored
+                              #   levels), LodMemory (hysteresis), Cull, FrameStats
       src/texture.rs          # Image (PNG/JPEG decode), Texturing, texture_uv
                               #   (box/planar/cylinder projection, mirrored in WGSL)
       src/solid/              # 3D parts (docs/3d-design.md)

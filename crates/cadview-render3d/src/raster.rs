@@ -573,6 +573,12 @@ struct Packed {
     groups: Vec<(usize, std::ops::Range<u32>)>,
 }
 
+/// Does the working render draw `it`? Not when culled ([`Cull`]), nor an
+/// empty mesh (which cannot back a buffer).
+fn drawn(it: &cadview_core::scene3d::FrameItem<'_>) -> bool {
+    it.cull == cadview_core::scene3d::Cull::Drawn && !it.draw.triangles.is_empty()
+}
+
 fn mesh_key(m: &Arc<RenderMesh>) -> usize {
     Arc::as_ptr(m) as usize
 }
@@ -583,10 +589,10 @@ fn pack(frame: &Frame3d<'_>) -> Packed {
     let mut members: Vec<(usize, Vec<usize>)> = Vec::new();
     // Empty meshes draw nothing (and cannot back a buffer).
     for (i, it) in frame.items.iter().enumerate() {
-        if it.mesh.triangles.is_empty() {
+        if !drawn(it) {
             continue;
         }
-        let key = mesh_key(it.mesh);
+        let key = mesh_key(it.draw);
         let g = *group_of.entry(key).or_insert_with(|| {
             members.push((key, Vec::new()));
             members.len() - 1
@@ -635,7 +641,7 @@ fn pack(frame: &Frame3d<'_>) -> Packed {
                 push_f32(&mut p.items, &row);
             }
             debug_assert_eq!(p.items.len() - start, ITEM_SIZE);
-            let m = it.mesh;
+            let m = it.draw;
             for [a, b] in &it.edges {
                 let (a, b) = (m.positions[*a as usize], m.positions[*b as usize]);
                 push_f32(
@@ -767,17 +773,13 @@ impl RasterRenderer {
     fn prepare_meshes(&mut self, device: &wgpu::Device, frame: &Frame3d<'_>) {
         self.frame_no += 1;
         let now = self.frame_no;
-        for it in frame
-            .items
-            .iter()
-            .filter(|it| !it.mesh.triangles.is_empty())
-        {
-            let key = mesh_key(it.mesh);
+        for it in frame.items.iter().filter(|it| drawn(it)) {
+            let key = mesh_key(it.draw);
             if let Some(c) = self.cache.get_mut(&key) {
                 c.last_used = now;
                 continue;
             }
-            let m: &RenderMesh = it.mesh;
+            let m: &RenderMesh = it.draw;
             let mut vertices = Vec::with_capacity(m.positions.len() * 24);
             for (pos, n) in m.positions.iter().zip(&m.normals) {
                 push_f32(
@@ -808,7 +810,7 @@ impl RasterRenderer {
             self.cache.insert(
                 key,
                 CachedMesh {
-                    _mesh: Arc::clone(it.mesh),
+                    _mesh: Arc::clone(it.draw),
                     vertices: buffer("render3d_vertices", &vertices, wgpu::BufferUsages::VERTEX),
                     indices: buffer("render3d_indices", &indices, wgpu::BufferUsages::INDEX),
                     index_count: (m.triangles.len() * 3) as u32,

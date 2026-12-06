@@ -1159,6 +1159,45 @@ Example 14 (`examples/3d/14-garden-textures.js`) textures a brick wall,
 klinker paving and a trunk, and plants a lawn of 3 400 grass and flower
 cards and a tree whose crown is one card.
 
+#### Levels of detail and culling
+
+The working render (and the 3D viewer) draws a part far away as a coarser
+mesh, and leaves out what it cannot see, decided in core for each frame:
+
+- **Automatic levels** (`lod`, default `true`). Each mesh with enough
+  triangles gets coarser copies at cells of a fortieth to half of its box
+  diagonal: the kernel's tessellation at that chord where it saves
+  triangles, otherwise the mesh with its vertices merged on a grid of that
+  cell. Each part draws the coarsest copy whose cell is within a pixel at
+  its distance, so the change stays under what the image resolves. Levels
+  are made once per definition and chord and cached with its meshes.
+- **Culling** (`cull`, default `true`). A part whose box is outside the
+  view, or which is less than a pixel across, is not drawn.
+- **Authored levels** (`lods`). A script gives one object several
+  representations with `cad.lod`, nearest first, each up to a distance (mm)
+  from the camera to the centre of the first level's box:
+
+```js
+const tree = cad.lod([
+  { parts: detailedTree, upTo: 15000 },
+  { parts: simpleTree, upTo: 60000 },
+  { cards: crownCard },            // beyond: one card (cad.cards entry)
+]);
+await cad.render({ view: "iso", lods: [tree] });
+```
+
+  A frame draws one level of each object and leaves the others' parts out,
+  in both renders. The last level may have `upTo` too; beyond it the object
+  is not drawn. A level's cards belong in the `lods` entry only, not also in
+  `cards`. The viewer switches a level only once the distance is 15 % past
+  its boundary, so a slow orbit does not make it flicker.
+
+The presentation render traces every part at full detail (a part outside
+the view still casts shadows and shows in reflections); only authored
+levels change what it sees. A working `cad.render` returns what it did in
+`lod`: `{items, hiddenByLevels, outside, small, coarser, trianglesFull,
+trianglesDrawn, savedOutside, savedSmall, savedLod}`.
+
 ### Prebaked scenes: `cad.bake3d`
 
 A server script writes what a viewer without a kernel needs: the parts,

@@ -1040,3 +1040,66 @@ fn render_views_include_the_four_isometric_corners() {
     }
     assert!(super::scene::parts_scene(&d, &json!({ "view": "iso-up" }), (100, 100)).is_err());
 }
+
+/// `lods`: one object, two levels; a frame draws the level for the
+/// camera's distance and leaves the other out, in both renders.
+#[test]
+fn authored_levels_draw_one_level_by_distance() {
+    let mut d = doc();
+    let box_of = |d: &mut Document, h: f64| {
+        call(
+            d,
+            "extrude",
+            json!({"profile": {"min": [0, 0], "max": [100, 100]}, "distance": h}),
+        )
+    };
+    let near = box_of(&mut d, 100.0);
+    let far = box_of(&mut d, 60.0);
+    let opts = |eye: [f64; 3], levels: Value| json!({"camera": {"eye": eye, "target": [50, 50, 50]}, "lods": [{"levels": levels}]});
+    let levels = json!([{"select": near["id"], "upTo": 1000}, {"select": far["id"]}]);
+    let drawn = |eye: [f64; 3], levels: &Value| {
+        let ps = super::scene::parts_scene(&d, &opts(eye, levels.clone()), (100, 100)).unwrap();
+        let f = crate::scene3d::build_frame(&ps.scene, 100, 100);
+        (
+            f.items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            f.stats.lod_hidden,
+        )
+    };
+    assert_eq!(drawn([50.0, -500.0, 50.0], &levels), (vec![0], 1));
+    assert_eq!(drawn([50.0, -5000.0, 50.0], &levels), (vec![1], 1));
+    // A last level with upTo: beyond it, nothing.
+    let gone = json!([{"select": near["id"], "upTo": 1000}, {"select": far["id"], "upTo": 3000}]);
+    assert_eq!(drawn([50.0, -5000.0, 50.0], &gone), (vec![], 2));
+    // Hysteresis: a view that remembers the near level keeps it just past
+    // the boundary.
+    let ps =
+        super::scene::parts_scene(&d, &opts([50.0, -1050.0, 50.0], levels.clone()), (100, 100))
+            .unwrap();
+    let mut memory = crate::scene3d::LodMemory::default();
+    memory.groups.insert(0, 0);
+    let f = crate::scene3d::build_frame_with(&ps.scene, 100, 100, Some(&mut memory));
+    assert_eq!(f.items.iter().map(|i| i.index).collect::<Vec<_>>(), [0]);
+    let f = crate::scene3d::build_frame(&ps.scene, 100, 100);
+    assert_eq!(f.items.iter().map(|i| i.index).collect::<Vec<_>>(), [1]);
+    for (bad, says) in [
+        (
+            json!([{"select": near["id"]}, {"select": far["id"]}]),
+            "upTo",
+        ),
+        (
+            json!([{"select": near["id"], "upTo": 10}, {"select": far["id"], "upTo": 5}]),
+            "larger",
+        ),
+        (
+            json!([{"select": near["id"], "upTo": 10, "far": 1}]),
+            "unknown key",
+        ),
+        (json!([{"upTo": 10}]), "one of select or cards"),
+        (json!([]), "non-empty"),
+    ] {
+        let e = super::scene::parts_scene(&d, &opts([0.0, -500.0, 0.0], bad.clone()), (100, 100))
+            .err()
+            .unwrap();
+        assert!(e.contains(says), "{bad}: {e}");
+    }
+}

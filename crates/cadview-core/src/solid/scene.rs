@@ -473,11 +473,20 @@ pub fn texture_names(o: &Value) -> Vec<String> {
         add(m.get("default"), &keys);
     }
     add(o.get("ground").and_then(|g| g.get("material")), &keys);
-    if let Some(Value::Array(cards)) = o.get("cards") {
-        for c in cards {
-            add(Some(c), &["texture"]);
-            add(c.get("material"), &keys);
+    let mut cards: Vec<&Value> = Vec::new();
+    if let Some(Value::Array(list)) = o.get("cards") {
+        cards.extend(list);
+    }
+    if let Some(Value::Array(groups)) = o.get("lods") {
+        for g in groups {
+            if let Some(Value::Array(levels)) = g.get("levels") {
+                cards.extend(levels.iter().filter_map(|l| l.get("cards")));
+            }
         }
+    }
+    for c in cards {
+        add(Some(c), &["texture"]);
+        add(c.get("material"), &keys);
     }
     out
 }
@@ -616,15 +625,31 @@ fn add_cards(scene: &mut Scene3d, o: &Value, tex: &mut Textures<'_>) -> Result<u
     };
     let mut total = 0;
     for (i, c) in list.iter().enumerate() {
-        let what = format!("cards[{i}]");
-        let e = cards_entry(c, &what)?;
-        total += e.points.len();
-        if total > MAX_CARDS {
+        add_cards_entry(scene, c, &format!("cards[{i}]"), tex, &mut total)?;
+    }
+    Ok(total)
+}
+
+/// Add the cards of one entry as items and count them into `total`;
+/// returns the range of the items added (empty when its image is not
+/// loaded).
+fn add_cards_entry(
+    scene: &mut Scene3d,
+    c: &Value,
+    what: &str,
+    tex: &mut Textures<'_>,
+    total: &mut usize,
+) -> Result<std::ops::Range<usize>, String> {
+    let start = scene.items.len();
+    {
+        let e = cards_entry(c, what)?;
+        *total += e.points.len();
+        if *total > MAX_CARDS {
             return Err(format!("at most {MAX_CARDS} cards in one scene"));
         }
         // Cards whose image is not loaded are left out (see Textures).
         let Some(image) = tex.index(&e.texture, &format!("{what}.texture"))? else {
-            continue;
+            return Ok(start..start);
         };
         let [w, h] = e.size;
         let base = Material {
@@ -667,7 +692,102 @@ fn add_cards(scene: &mut Scene3d, o: &Value, tex: &mut Textures<'_>) -> Result<u
             });
         }
     }
-    Ok(total)
+    Ok(start..scene.items.len())
+}
+
+/// The `lods` render option: objects with levels of detail, each
+/// `{levels: [{select, upTo?} | {cards, upTo?}, ...]}`, nearest level
+/// first. A level is drawn while the camera is up to `upTo` mm from the
+/// object (the centre of its first level's box) and beyond the level
+/// before; the last level without `upTo` reaches to any distance, with it
+/// the object is not drawn beyond. A level's parts are those of `select`
+/// (a part selector) that the render draws; its cards are one `cards`
+/// entry. `part_items` maps a drawn part to its item. Returns the cards
+/// added.
+fn add_lods(
+    scene: &mut Scene3d,
+    o: &Value,
+    doc: &Document,
+    part_items: &std::collections::HashMap<crate::types::EntityId, usize>,
+    tex: &mut Textures<'_>,
+    total: &mut usize,
+) -> Result<(), String> {
+    let groups = match o.get("lods") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err("lods is a list of {levels: [...]} (see cad.lod)".into()),
+    };
+    for (g, group) in groups.iter().enumerate() {
+        let what = format!("lods[{g}]");
+        let levels = match group.get("levels") {
+            Some(Value::Array(l)) if !l.is_empty() => l,
+            _ => return Err(format!("{what}: levels is a non-empty list")),
+        };
+        let mut out: Vec<(Vec<usize>, f64)> = Vec::new();
+        let mut last_up_to = 0.0;
+        for (l, level) in levels.iter().enumerate() {
+            let what = format!("{what}.levels[{l}]");
+            let Value::Object(m) = level else {
+                return Err(format!("{what} is {{select, upTo?}} or {{cards, upTo?}}"));
+            };
+            if let Some(k) = m
+                .keys()
+                .find(|k| !["select", "cards", "upTo"].contains(&k.as_str()))
+            {
+                return Err(format!("{what}: unknown key '{k}' (select, cards, upTo)"));
+            }
+            let up_to = match m.get("upTo") {
+                None | Some(Value::Null) if l + 1 == levels.len() => f64::INFINITY,
+                None | Some(Value::Null) => {
+                    return Err(format!(
+                        "{what}: upTo (mm) is needed on all levels but the last"
+                    ))
+                }
+                Some(v) => v
+                    .as_f64()
+                    .filter(|d| d.is_finite() && *d > last_up_to)
+                    .ok_or_else(|| {
+                        format!("{what}: upTo is a distance in mm, larger than the level before's")
+                    })?,
+            };
+            last_up_to = up_to;
+            let items = match (m.get("select"), m.get("cards")) {
+                (Some(sel), None) => crate::dispatch_3d::select_parts_value(doc, sel)
+                    .map_err(|e| format!("{what}.select: {e}"))?
+                    .iter()
+                    .filter_map(|id| part_items.get(id).copied())
+                    .collect(),
+                (None, Some(c)) => {
+                    add_cards_entry(scene, c, &format!("{what}.cards"), tex, total)?.collect()
+                }
+                _ => return Err(format!("{what} has one of select or cards")),
+            };
+            out.push((items, up_to));
+        }
+        if out.last().is_some_and(|l| l.1.is_finite()) {
+            // Beyond the last level: nothing.
+            out.push((Vec::new(), f64::INFINITY));
+        }
+        // The object's centre: its first level's box (the first level with
+        // items, if the first has none).
+        let boxes: Vec<_> = out
+            .iter()
+            .find(|l| !l.0.is_empty())
+            .map(|l| l.0.iter().filter_map(|&i| scene.item_bounds(i)).collect())
+            .unwrap_or_default();
+        let Some(b) = crate::scene3d::bounds_of(boxes.iter().flat_map(|b| [b.min, b.max])) else {
+            continue;
+        };
+        scene.lod_groups.push(crate::scene3d::LodGroup {
+            centre: Point3::new(
+                0.5 * (b.min.x + b.max.x),
+                0.5 * (b.min.y + b.max.y),
+                0.5 * (b.min.z + b.max.z),
+            ),
+            levels: out,
+        });
+    }
+    Ok(())
 }
 
 /// The `materials` render option: `{attr, map: {value: material}, default?}`.
@@ -1097,10 +1217,9 @@ pub fn parts_scene(doc: &Document, o: &Value, pixels: (u32, u32)) -> Result<Part
     if ids.is_empty() {
         return Err("no parts to draw (the document has none, or select picks none)".into());
     }
-    let parts: Vec<_> = ids
-        .iter()
-        .map(|id| doc.part(*id).expect("selected"))
-        .collect();
+    // One pass over the parts (Document::part is a linear search).
+    let by_id: std::collections::HashMap<_, _> = doc.parts.iter().map(|p| (p.id, p)).collect();
+    let parts: Vec<_> = ids.iter().map(|id| by_id[id]).collect();
 
     // World boxes: the scene's size sets the tessellation tolerance.
     let mut all: Option<Aabb3> = None;
@@ -1204,18 +1323,30 @@ pub fn parts_scene(doc: &Document, o: &Value, pixels: (u32, u32)) -> Result<Part
     }
     let mut tex = Textures::new(doc);
     let materials = MaterialMap::from_options(o, &mut tex)?;
+    let auto_lod = match o.get("lod") {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => true,
+        Some(Value::Bool(false)) => false,
+        Some(_) => return Err("lod is true (default: coarser meshes far away) or false".into()),
+    };
     let mut triangles = 0;
+    let mut mesh_lods = Vec::new();
     for p in &parts {
         let def = &doc.part_defs[&p.def];
         let mesh = solids
             .render_mesh(&doc.part_defs, def, chord)
             .map_err(|e| format!("part {}: {e}", part_key(p.id)))?;
+        if auto_lod {
+            // Levels are an optimisation: a part they fail for is drawn whole.
+            mesh_lods.push(solids.mesh_lods(&doc.part_defs, def, chord).ok().flatten());
+        }
         triangles += mesh.triangles.len();
         let [r, g, b] = colors[&p.id];
         let base = Material::from_srgb8(r, g, b);
         scene.add_shared(mesh, p.placement, materials.material_of(p, base, &mut tex));
     }
-    let cards = add_cards(&mut scene, o, &mut tex)?;
+    let part_items: std::collections::HashMap<_, _> =
+        parts.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+    let mut cards = add_cards(&mut scene, o, &mut tex)?;
     if let Some(env) = o.get("environment").filter(|v| !v.is_null()) {
         scene.environment = environment(env)?;
     }
@@ -1317,6 +1448,18 @@ pub fn parts_scene(doc: &Document, o: &Value, pixels: (u32, u32)) -> Result<Part
         }
     }
 
+    // Levels of detail last, on the placements as drawn (exploded).
+    add_lods(&mut scene, o, doc, &part_items, &mut tex, &mut cards)?;
+    if auto_lod {
+        // Parts' levels come from the evaluator's cache; cards have none.
+        mesh_lods.resize(scene.items.len(), None);
+        scene.mesh_lods = mesh_lods;
+    }
+    match o.get("cull") {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) => scene.cull = false,
+        Some(_) => return Err("cull is true (default) or false".into()),
+    }
     let (textures, missing_images) = tex.finish();
     scene.textures = textures;
     Ok(PartsScene {

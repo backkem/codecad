@@ -844,6 +844,46 @@ cards"; example 14.
   server does not send the images to the browser's document yet); scripts
   in the browser sandbox cannot load images.
 
+### 3D5a, render speed: culling and levels of detail (2026-12-06)
+
+Profiled first (`cadview-render3d/examples/profile.rs`, stage by stage on a
+bake) on a synthetic garden of the owner's size: 12 920 parts (33 trees of
+ball crowns, 500 stakes, 530 flower clumps, shingle), 1 040 definitions,
+4.86 M placed triangles from 150 k distinct (instances already share meshes
+in both renders). On lavapipe the tracer is over 99 % of a presentation
+render; the working raster is fragment-bound; scene building spent its time
+in part lookups (`Document::part` is linear) and in boxes over every placed
+vertex.
+
+- **Scene and frame**: parts looked up through one map; item boxes from the
+  mesh box when a placement only moves. `parts_scene` 237 to about 300 ms
+  warm with levels of detail (365 to 510 ms cold, which now also makes the
+  levels once), `scene.bounds` 26.7 to 0.6 ms, `fit_camera` 27.6 to 0.4 ms,
+  `build_frame` 78.8 to 36 ms.
+- **Culling** (`scene3d::build_frame`, `lod.rs`): per item, its placed box
+  against the view's clip planes and its size against a pixel. The working
+  render draws only what passes; edges are found only for those. Pixel-exact
+  (0 pixels differ from the full render). Eye-level view across the garden:
+  8 598 of 12 920 items outside, 3.16 M of 4.86 M triangles skipped, edges
+  436 k to 145 k. A close view of one corner: 4.70 M skipped, frame 60 to
+  7 ms, raster 1.43 s to 0.21 s on lavapipe.
+- **Automatic levels**: up to six coarser copies per mesh at cells of 1/64
+  to 1/2.5 of its diagonal (kernel tessellation at that chord where it saves
+  triangles, else vertex clustering), cached with the meshes; each item
+  draws the coarsest whose cell is within a pixel at its distance. The fit
+  view of the whole garden: 7 517 items coarser, 1.04 M of 4.86 M triangles
+  saved, 0.7 % of pixels differ (one-pixel speckle on small balls).
+- **Authored levels**: `cad.lod([{parts, upTo}, ..., {cards}])` and the
+  `lods` option; a frame keeps one level per object in both renders, with
+  15 % hysteresis through a `LodMemory` a viewer keeps between frames.
+- **Viewer**: frames carry the working render's choice (`FrameItem::draw`,
+  `cull`); the raster draws the chosen mesh and skips culled items; the
+  tracer traces the full mesh of every item a frame keeps.
+
+Not yet: the impostor card baked from an object's own detailed level (a
+script gives the card for now); screen-size thresholds for authored levels
+(distances only); edges on coarse levels can show a few extra creases.
+
 ### 3D in the browser: 3D2b's viewport and 3D5a's browser side (2026-11-18)
 
 The browser shows parts in both render modes, from the same core code as

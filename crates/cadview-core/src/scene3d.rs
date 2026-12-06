@@ -30,6 +30,7 @@
 //!   layout of a WGSL `mat4x4<f32>`, and act on column vectors (`M * v`).
 //! - Colours in [`Material`] and [`Frame3d`] are linear-light RGB in [0, 1].
 
+pub use crate::lod::{Cull, FrameStats, LodGroup, LodMemory, MeshLods};
 use crate::render::FIT_MARGIN;
 use crate::solid::{Aabb3, Placement, Point3, TriMesh, Vec3};
 pub use crate::texture::{texture_uv, Image, Mapping, TextureSpace, Texturing, MAX_TEXTURES};
@@ -302,7 +303,7 @@ impl RenderMesh {
     }
 }
 
-fn bounds_of(points: impl Iterator<Item = Point3>) -> Option<Aabb3> {
+pub(crate) fn bounds_of(points: impl Iterator<Item = Point3>) -> Option<Aabb3> {
     let mut b: Option<Aabb3> = None;
     for p in points.filter(|p| p.is_finite()) {
         b = Some(match b {
@@ -2358,6 +2359,16 @@ pub struct Scene3d {
     /// The images materials refer to by index ([`Texturing`]), at most
     /// [`MAX_TEXTURES`].
     pub textures: Vec<Arc<Image>>,
+    /// Objects with authored levels of detail: a frame keeps one level of
+    /// each and leaves the other levels' items out, in both renders.
+    pub lod_groups: Vec<LodGroup>,
+    /// The automatic levels of each item's mesh ([`Scene3d::prepare_lods`]),
+    /// shared by items that share a mesh; empty for none (every item drawn
+    /// at full detail).
+    pub mesh_lods: Vec<Option<Arc<MeshLods>>>,
+    /// Leave items outside the view, or under a pixel across, out of the
+    /// working render.
+    pub cull: bool,
 }
 
 impl Default for Scene3d {
@@ -2379,6 +2390,9 @@ impl Default for Scene3d {
             portals: Vec::new(),
             lights: Vec::new(),
             textures: Vec::new(),
+            lod_groups: Vec::new(),
+            mesh_lods: Vec::new(),
+            cull: true,
         }
     }
 }
@@ -2406,21 +2420,45 @@ impl Scene3d {
         });
     }
 
+    /// Make the automatic levels of detail of every item's mesh
+    /// ([`MeshLods::of`]), once per shared mesh. The working render then
+    /// draws each item at the coarsest level its size on screen allows.
+    pub fn prepare_lods(&mut self) {
+        let mut made: HashMap<usize, Option<Arc<MeshLods>>> = HashMap::new();
+        self.mesh_lods = self
+            .items
+            .iter()
+            .map(|it| {
+                made.entry(Arc::as_ptr(&it.mesh) as usize)
+                    .or_insert_with(|| {
+                        let l = MeshLods::of(&it.mesh);
+                        (!l.levels.is_empty()).then(|| Arc::new(l))
+                    })
+                    .clone()
+            })
+            .collect();
+    }
+
     /// The world box of every placed vertex, or `None` for an empty scene.
     pub fn bounds(&self) -> Option<Aabb3> {
-        bounds_of(self.items.iter().flat_map(|item| {
-            let m = placement_matrix(&item.placement);
-            item.mesh
-                .positions
-                .iter()
-                .map(move |&p| transform_point(&m, p))
-        }))
+        let boxes: Vec<Aabb3> = (0..self.items.len())
+            .filter_map(|i| self.item_bounds(i))
+            .collect();
+        bounds_of(boxes.iter().flat_map(|b| [b.min, b.max]))
     }
 
     /// The world box of item `i`, or `None` for an empty mesh or a wrong
-    /// index.
+    /// index. Exact: an item that is only moved takes its mesh's box moved
+    /// (the same numbers as moving every vertex); a turned one transforms
+    /// every vertex.
     pub fn item_bounds(&self, i: usize) -> Option<Aabb3> {
         let item = self.items.get(i)?;
+        if item.placement.rotation == [1.0, 0.0, 0.0, 0.0] {
+            let b = item.mesh.bounds?;
+            let t = item.placement.translation;
+            let moved = |p: Point3| Point3::new(p.x + t.x, p.y + t.y, p.z + t.z);
+            return Some(Aabb3::new(moved(b.min), moved(b.max)));
+        }
         let m = placement_matrix(&item.placement);
         bounds_of(item.mesh.positions.iter().map(|&p| transform_point(&m, p)))
     }
@@ -2574,6 +2612,14 @@ pub struct FrameItem<'a> {
     /// The centre of the mesh's box, mesh frame: the axis of a cylinder
     /// texture projection ([`texture_uv`]).
     pub centre: Point3,
+    /// The index of the scene item.
+    pub index: usize,
+    /// What the working render draws: `mesh` or a coarser level of it
+    /// ([`crate::lod`]). The presentation render traces `mesh`.
+    pub draw: &'a Arc<RenderMesh>,
+    /// Whether the working render draws this item. The presentation render
+    /// traces every item of the frame.
+    pub cull: Cull,
 }
 
 /// The ground as a backend draws it: a square of side `2 half_size` about
@@ -2695,7 +2741,11 @@ pub struct Frame3d<'a> {
     pub lights: Vec<FrameLight>,
     /// The images the items' materials refer to ([`Texturing`]).
     pub textures: &'a [Arc<Image>],
+    /// The scene's items, less those that authored levels of detail leave
+    /// out of this frame.
     pub items: Vec<FrameItem<'a>>,
+    /// What levels of detail and culling did.
+    pub stats: FrameStats,
 }
 
 /// The lights of a frame: the first [`MAX_LIGHTS`] valid ones that give
@@ -2718,6 +2768,17 @@ pub fn frame_lights(lights: &[Light]) -> Vec<FrameLight> {
 /// scene's camera as it is (call [`Scene3d::fit_camera`] first to frame
 /// everything).
 pub fn build_frame(scene: &Scene3d, width: u32, height: u32) -> Frame3d<'_> {
+    build_frame_with(scene, width, height, None)
+}
+
+/// [`build_frame`], with the levels of detail of the frame before kept in
+/// `memory` (and updated) for hysteresis: what an interactive view calls.
+pub fn build_frame_with<'a>(
+    scene: &'a Scene3d,
+    width: u32,
+    height: u32,
+    memory: Option<&mut LodMemory>,
+) -> Frame3d<'a> {
     let cam = &scene.camera;
     let aspect = width.max(1) as f64 / height.max(1) as f64;
     let bounds = scene.bounds();
@@ -2838,12 +2899,28 @@ pub fn build_frame(scene: &Scene3d, width: u32, height: u32) -> Frame3d<'_> {
             })
         }),
     };
+    let view_projection = mat_mul(&projection, &view);
+    let pixel_world = 2.0 * cam.half_height() / height.max(1) as f64;
+    let (items, stats) = frame_items(
+        scene,
+        FrameView {
+            eye,
+            up: cam.up(),
+            view_projection,
+            // The world size of a pixel per mm of distance (perspective), or
+            // everywhere (orthographic).
+            pixel_per_mm: 2.0 * (0.5 * cam.fov_y).tan() / height.max(1) as f64,
+            pixel_world,
+            distance: cam.distance,
+        },
+        memory,
+    );
     Frame3d {
         width,
         height,
         view,
         projection,
-        view_projection: mat_mul(&projection, &view),
+        view_projection,
         eye,
         key_direction: to_world(l.key_direction),
         fill_direction: to_world(l.fill_direction),
@@ -2857,42 +2934,185 @@ pub fn build_frame(scene: &Scene3d, width: u32, height: u32) -> Frame3d<'_> {
         clip_mode: scene.clip_mode,
         near_far,
         pixel_ratio: 1.0,
-        pixel_world: 2.0 * cam.half_height() / height.max(1) as f64,
+        pixel_world,
         environment,
         exposure: exposure_scale(scene.exposure),
         portals: scene.portals.iter().take(MAX_PORTALS).copied().collect(),
         lights: frame_lights(&scene.lights),
         textures: &scene.textures,
-        items: scene
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| !it.mesh.triangles.is_empty())
-            .map(|(index, it)| {
-                let model = match it.facing {
-                    None => placement_matrix(&it.placement),
-                    Some(f) => card_matrix(&it.placement, f, eye, cam.up()),
-                };
-                let edges = if scene.edges.is_some() {
-                    visible_edges(&it.mesh, &model, eye)
-                } else {
-                    Vec::new()
-                };
-                FrameItem {
-                    mesh: &it.mesh,
-                    model,
-                    material: it.material,
-                    section_color: it.section.map_or_else(
-                        || default_section_color(&it.material),
-                        |c| c.map(srgb_to_linear),
-                    ),
-                    edges,
-                    pattern: pattern_frame(&it.material, &it.mesh, index),
-                    centre: it.mesh.bounds.map_or(Point3::ORIGIN, |b| box_center(&b)),
-                }
-            })
-            .collect(),
+        items,
+        stats,
     }
+}
+
+/// What [`frame_items`] needs of the camera.
+struct FrameView {
+    eye: [f64; 4],
+    up: Vec3,
+    view_projection: Mat4,
+    pixel_per_mm: f64,
+    pixel_world: f64,
+    /// The camera's distance from its target.
+    distance: f64,
+}
+
+impl FrameView {
+    /// The world size of a pixel at distance `d` (perspective) or anywhere.
+    fn pixel_at(&self, d: f64) -> f64 {
+        if self.eye[3] == 0.0 {
+            self.pixel_world
+        } else {
+            (d * self.pixel_per_mm).max(1e-12)
+        }
+    }
+
+    /// Distance from the eye to the nearest point of `b` (orthographic: to
+    /// the target, which sets the scale).
+    fn distance(&self, b: &Aabb3) -> f64 {
+        if self.eye[3] == 0.0 {
+            return 0.0;
+        }
+        let e = [self.eye[0], self.eye[1], self.eye[2]];
+        let lo = [b.min.x, b.min.y, b.min.z];
+        let hi = [b.max.x, b.max.y, b.max.z];
+        (0..3)
+            .map(|k| (lo[k] - e[k]).max(e[k] - hi[k]).max(0.0).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    }
+
+    /// Is `b` wholly outside one side of the view?
+    fn outside(&self, b: &Aabb3) -> bool {
+        let m = &self.view_projection;
+        let clip: Vec<[f64; 4]> = aabb_corners(b)
+            .iter()
+            .map(|p| {
+                std::array::from_fn(|r| m[0][r] * p.x + m[1][r] * p.y + m[2][r] * p.z + m[3][r])
+            })
+            .collect();
+        let all = |f: &dyn Fn(&[f64; 4]) -> bool| clip.iter().all(f);
+        all(&|c| c[0] < -c[3])
+            || all(&|c| c[0] > c[3])
+            || all(&|c| c[1] < -c[3])
+            || all(&|c| c[1] > c[3])
+            || all(&|c| c[3] <= 0.0)
+    }
+}
+
+/// The world box of `mesh` placed by `model`: its box's corners moved.
+fn placed_box(mesh: &RenderMesh, model: &Mat4) -> Option<Aabb3> {
+    let b = mesh.bounds?;
+    bounds_of(aabb_corners(&b).iter().map(|&p| transform_point(model, p)))
+}
+
+/// The items of a frame: authored levels, culling, automatic levels and
+/// edges ([`crate::lod`]).
+fn frame_items<'a>(
+    scene: &'a Scene3d,
+    fv: FrameView,
+    mut memory: Option<&mut LodMemory>,
+) -> (Vec<FrameItem<'a>>, FrameStats) {
+    let mut stats = FrameStats::default();
+    // Authored levels: the items of the levels not kept.
+    let mut hidden = vec![false; scene.items.len()];
+    for (g, group) in scene.lod_groups.iter().enumerate() {
+        let d = if fv.eye[3] == 0.0 {
+            // Orthographic: the camera's distance, at which a perspective
+            // view shows the same scale.
+            fv.distance
+        } else {
+            Point3::new(fv.eye[0], fv.eye[1], fv.eye[2]).distance(group.centre)
+        };
+        let previous = memory.as_ref().and_then(|m| m.groups.get(&g).copied());
+        let keep = group.pick(d, previous);
+        if let Some(m) = memory.as_deref_mut() {
+            m.groups.insert(g, keep);
+        }
+        for (l, (members, _)) in group.levels.iter().enumerate() {
+            if l != keep {
+                for &i in members {
+                    if let Some(h) = hidden.get_mut(i) {
+                        *h = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut items = Vec::with_capacity(scene.items.len());
+    for (index, it) in scene.items.iter().enumerate() {
+        if it.mesh.triangles.is_empty() {
+            continue;
+        }
+        if hidden[index] {
+            stats.lod_hidden += 1;
+            continue;
+        }
+        let model = match it.facing {
+            None => placement_matrix(&it.placement),
+            Some(f) => card_matrix(&it.placement, f, fv.eye, fv.up),
+        };
+        let full = it.mesh.triangles.len();
+        stats.items += 1;
+        stats.triangles_full += full;
+        let mut draw = &it.mesh;
+        let mut cull = Cull::Drawn;
+        if let Some(b) = placed_box(&it.mesh, &model) {
+            let pixel = fv.pixel_at(fv.distance(&b));
+            if scene.cull && fv.outside(&b) {
+                cull = Cull::Outside;
+            } else if scene.cull && b.min.distance(b.max) < crate::lod::MIN_PIXELS * pixel {
+                cull = Cull::Small;
+            } else if let Some(Some(lods)) = scene.mesh_lods.get(index) {
+                let previous = memory.as_ref().and_then(|m| m.items.get(&index).copied());
+                let level = crate::lod::pick_level(lods, pixel, previous);
+                if let Some(m) = memory.as_deref_mut() {
+                    m.items.insert(index, level);
+                }
+                if level > 0 {
+                    draw = &lods.levels[level - 1].1;
+                }
+            }
+        }
+        match cull {
+            Cull::Drawn => {
+                let n = draw.triangles.len();
+                stats.triangles_drawn += n;
+                if n < full {
+                    stats.coarser += 1;
+                    stats.saved_lod += full - n;
+                }
+            }
+            Cull::Outside => {
+                stats.outside += 1;
+                stats.saved_outside += full;
+            }
+            Cull::Small => {
+                stats.small += 1;
+                stats.saved_small += full;
+            }
+        }
+        let edges = if scene.edges.is_some() && cull == Cull::Drawn {
+            visible_edges(draw, &model, fv.eye)
+        } else {
+            Vec::new()
+        };
+        items.push(FrameItem {
+            mesh: &it.mesh,
+            model,
+            material: it.material,
+            section_color: it.section.map_or_else(
+                || default_section_color(&it.material),
+                |c| c.map(srgb_to_linear),
+            ),
+            edges,
+            pattern: pattern_frame(&it.material, &it.mesh, index),
+            centre: it.mesh.bounds.map_or(Point3::ORIGIN, |b| box_center(&b)),
+            index,
+            draw,
+            cull,
+        });
+    }
+    (items, stats)
 }
 
 /// Sharp edges plus the smooth edges that are silhouettes for `eye`
@@ -3158,6 +3378,61 @@ pub mod shapes {
 mod tests {
     use super::shapes::*;
     use super::*;
+
+    /// The working render leaves out what is outside the view or under a
+    /// pixel, and draws a ball a few pixels across at a coarser level; the
+    /// frame's statistics count it.
+    #[test]
+    fn frames_cull_and_pick_coarser_levels_by_size_on_screen() {
+        let mut s = Scene3d {
+            camera: Camera3d {
+                target: Point3::ORIGIN,
+                distance: 1000.0,
+                projection: Projection::Perspective,
+                ..Camera3d::default()
+            },
+            ..Scene3d::default()
+        };
+        let ball = Arc::new(RenderMesh::from_trimesh(
+            &sphere(100.0, 32, 64),
+            DEFAULT_CREASE_DEG,
+        ));
+        let tiny = Arc::new(RenderMesh::from_trimesh(
+            &sphere(0.05, 8, 16),
+            DEFAULT_CREASE_DEG,
+        ));
+        s.add_shared(ball.clone(), Placement::IDENTITY, Material::default());
+        s.add_shared(
+            ball.clone(),
+            Placement::translation(1e6, 0.0, 0.0),
+            Material::default(),
+        );
+        s.add_shared(tiny, Placement::IDENTITY, Material::default());
+        // Without levels: the ball whole, the other two culled.
+        let f = build_frame(&s, 100, 100);
+        let cull: Vec<Cull> = f.items.iter().map(|i| i.cull).collect();
+        assert_eq!(cull, [Cull::Drawn, Cull::Outside, Cull::Small]);
+        assert!(Arc::ptr_eq(f.items[0].draw, &ball));
+        assert!(f.items[1].edges.is_empty() && f.items[2].edges.is_empty());
+        assert_eq!((f.stats.outside, f.stats.small), (1, 1));
+        assert_eq!(f.stats.triangles_drawn, ball.triangles.len());
+        // With levels, at 25 px: about 19 mm a pixel at the ball, past the
+        // first level's cell (11 mm).
+        s.prepare_lods();
+        let f = build_frame(&s, 25, 25);
+        assert!(f.items[0].draw.triangles.len() < ball.triangles.len());
+        assert_eq!(f.stats.coarser, 1);
+        assert_eq!(
+            f.stats.triangles_drawn + f.stats.saved_lod,
+            ball.triangles.len()
+        );
+        // The presentation render's mesh stays the full one, and culling
+        // can be turned off.
+        assert!(Arc::ptr_eq(f.items[0].mesh, &ball));
+        s.cull = false;
+        let f = build_frame(&s, 100, 100);
+        assert!(f.items.iter().all(|i| i.cull == Cull::Drawn));
+    }
     use std::f64::consts::{FRAC_PI_2, PI};
 
     fn close(a: f64, b: f64, tol: f64) -> bool {

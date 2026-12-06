@@ -316,6 +316,8 @@ struct Entry {
     meshes: HashMap<u64, Result<Arc<RenderMesh>, EvalError>>,
     /// Plain triangle meshes by chord (f64 bits), for numeric oracles.
     trimeshes: HashMap<u64, Result<Arc<TriMesh>, EvalError>>,
+    /// Automatic levels of detail of the render mesh, by its chord.
+    lods: HashMap<u64, Option<Arc<crate::lod::MeshLods>>>,
     /// Exact faces and edges.
     topology: Option<Result<Arc<BrepTopology>, EvalError>>,
     used: u64,
@@ -437,6 +439,7 @@ impl Solids {
                 local_box: None,
                 meshes: HashMap::new(),
                 trimeshes: HashMap::new(),
+                lods: HashMap::new(),
                 topology: None,
                 used,
             },
@@ -529,6 +532,40 @@ impl Solids {
             e.meshes.insert(bits, m.clone());
         }
         m
+    }
+
+    /// The automatic levels of detail of `def`'s render mesh at `chord`
+    /// (cached; `None` for a mesh too small to need them): each level the
+    /// kernel's tessellation at the level's cell as chord where that saves
+    /// triangles, else the mesh decimated ([`crate::lod::MeshLods::of_with`]).
+    pub fn mesh_lods(
+        &self,
+        defs: &BTreeMap<DefId, PartDef>,
+        def: &PartDef,
+        chord: f64,
+    ) -> Result<Option<Arc<crate::lod::MeshLods>>, EvalError> {
+        let mesh = self.render_mesh(defs, def, chord)?;
+        let key = content_key(defs, def);
+        let bits = chord.to_bits();
+        if let Some(Some(l)) = self
+            .lock()
+            .entries
+            .get(&key)
+            .map(|e| e.lods.get(&bits).cloned())
+        {
+            return Ok(l);
+        }
+        let solid = self.solid(defs, def)?;
+        let lods = crate::lod::MeshLods::of_with(&mesh, |cell| {
+            (cell > chord)
+                .then(|| solid.tessellate(cell).ok())
+                .flatten()
+        });
+        let l = (!lods.levels.is_empty()).then(|| Arc::new(lods));
+        if let Some(e) = self.lock().entries.get_mut(&key) {
+            e.lods.insert(bits, l.clone());
+        }
+        Ok(l)
     }
 
     /// The triangle mesh of `def` at `chord` in its own frame (cached per

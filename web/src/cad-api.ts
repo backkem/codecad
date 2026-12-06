@@ -449,6 +449,38 @@ export interface RenderOptions {
    * them; the image's alpha below the cutoff is a hole, for shadows too.
    */
   cards?: CardsSpec[];
+  /**
+   * Objects with levels of detail (see `cad.lod`): each frame draws one
+   * level of each, by the camera's distance, in both renders.
+   */
+  lods?: LodSpec[];
+  /**
+   * Working render: draw parts far away as coarser meshes, each at the
+   * coarsest level its size on screen allows (default true). The
+   * presentation render always traces full detail.
+   */
+  lod?: boolean;
+  /**
+   * Working render: skip parts outside the view or under a pixel across
+   * (default true).
+   */
+  cull?: boolean;
+}
+
+/**
+ * One level of an object with levels of detail: some of the drawn parts,
+ * or a `cards` entry (an impostor: say a tree's crown as one card), drawn
+ * while the camera is up to `upTo` mm from the object. The last level may
+ * leave `upTo` out (any distance beyond); with it, the object disappears
+ * beyond.
+ */
+export type LodLevel =
+  | { parts: PartTarget; upTo?: number }
+  | { cards: CardsSpec; upTo?: number };
+
+/** One entry of the `lods` render option, as `cad.lod` returns it. */
+export interface LodSpec {
+  levels: ({ select: string | string[] | PartSelector; upTo?: number } | { cards: CardsSpec; upTo?: number })[];
 }
 
 /**
@@ -1315,6 +1347,30 @@ export function buildCadApi({
     cards: (spec: CardsSpec): CardsSpec => {
       call("cards", { ...spec });
       return spec;
+    },
+    /**
+     * One object with levels of detail, nearest first, for `lods: [...]`
+     * of cad.render, cad.bake3d or a 3D view: e.g.
+     * `cad.lod([{ parts: detailed, upTo: 15000 }, { parts: simple, upTo:
+     * 60000 }, { cards: crownCard }])`. Distances are from the camera to the
+     * centre of the first level's box, in mm; a view switches a level only
+     * once the distance is 15 % past its boundary, so it does not flicker.
+     * Put the levels' parts in the document as usual and their cards here
+     * only (not also in `cards`).
+     */
+    lod: (levels: LodLevel[]): LodSpec => {
+      if (!Array.isArray(levels) || levels.length === 0)
+        throw new Error("cad.lod: levels is a non-empty list");
+      return {
+        levels: levels.map((l, i) => {
+          if ("parts" in l) return { select: normalizePartTarget(l.parts), ...(l.upTo != null ? { upTo: l.upTo } : {}) };
+          if ("cards" in l) {
+            call("cards", { ...l.cards });
+            return { cards: l.cards, ...(l.upTo != null ? { upTo: l.upTo } : {}) };
+          }
+          throw new Error(`cad.lod: level ${i} has parts or cards`);
+        }),
+      };
     },
     copy3d: (
       t: PartTarget,

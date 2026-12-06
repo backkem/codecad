@@ -185,6 +185,21 @@ fn render_3d(
         "chord": built.chord,
         "kernel": built.kernel,
     });
+    if quality == Quality::Working {
+        let f = rendered.frame;
+        v["lod"] = json!({
+            "items": f.items,
+            "hiddenByLevels": f.lod_hidden,
+            "outside": f.outside,
+            "small": f.small,
+            "coarser": f.coarser,
+            "trianglesFull": f.triangles_full,
+            "trianglesDrawn": f.triangles_drawn,
+            "savedOutside": f.saved_outside,
+            "savedSmall": f.saved_small,
+            "savedLod": f.saved_lod,
+        });
+    }
     if let Some(t) = trace {
         v["samples"] = t["samples"].clone();
         v["denoised"] = json!(denoise);

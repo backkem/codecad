@@ -21,6 +21,7 @@ pub mod types;
 
 pub mod elmt;
 pub mod geo;
+pub mod lod;
 pub mod pdf;
 pub mod region;
 pub mod render;

@@ -15,13 +15,15 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 2 {
         return Err(
-            "usage: bake <scene.bake3d> <out.png> [--size WxH] [--quality q] [--spp n] [--seed n]"
+            "usage: bake <scene.bake3d> <out.png> [--size WxH] [--quality q] [--spp n] [--seed n] [--raw] [--adaptive t | --no-adaptive]"
                 .into(),
         );
     }
     let mut opts = RenderOptions3d::default();
-    // As `cad.render`: presentation renders are denoised unless `--raw`.
+    // As `cad.render`: presentation renders are denoised unless `--raw`,
+    // and sampled adaptively unless `--no-adaptive`.
     let mut raw = false;
+    opts.adaptive = cadview_render3d::trace::DEFAULT_ADAPTIVE;
     let mut rest = args[2..].iter();
     while let Some(a) = rest.next() {
         let mut val = || rest.next().cloned().ok_or(format!("{a} needs a value"));
@@ -31,6 +33,10 @@ fn main() -> Result<(), String> {
             "--spp" => opts.spp = val()?.parse().map_err(|e| format!("--spp: {e}"))?,
             "--seed" => opts.seed = val()?.parse().map_err(|e| format!("--seed: {e}"))?,
             "--raw" => raw = true,
+            "--adaptive" => {
+                opts.adaptive = val()?.parse().map_err(|e| format!("--adaptive: {e}"))?
+            }
+            "--no-adaptive" => opts.adaptive = 0.0,
             other => return Err(format!("unknown option {other}")),
         }
     }

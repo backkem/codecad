@@ -117,6 +117,18 @@ fn render_3d(
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("render: denoise is true or false".into()),
     };
+    // Adaptive sampling is on for presentation renders unless the script
+    // says `adaptive: false`, or gives its own error target.
+    let adaptive = match a.get("adaptive") {
+        None | Some(Value::Null) | Some(Value::Bool(true)) => {
+            cadview_render3d::trace::DEFAULT_ADAPTIVE
+        }
+        Some(Value::Bool(false)) => 0.0,
+        Some(v) => v
+            .as_f64()
+            .filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0)
+            .ok_or("render: adaptive is true, false or an error target between 0 and 1")?,
+    };
     let opts3 = RenderOptions3d {
         size: opts.size,
         pixel_ratio: opts.pixel_ratio,
@@ -126,6 +138,7 @@ fn render_3d(
         spp: count("spp", cadview_render3d::trace::DEFAULT_SPP)?,
         seed: count("seed", 0)?,
         denoise,
+        adaptive,
     };
     opts3.validate().map_err(|e| format!("render: {e}"))?;
     let scene_start = Instant::now();
@@ -203,6 +216,7 @@ fn render_3d(
     if let Some(t) = trace {
         v["samples"] = t["samples"].clone();
         v["denoised"] = json!(denoise);
+        v["adaptive"] = json!(adaptive);
         v["trace"] = t;
     }
     Ok(v)

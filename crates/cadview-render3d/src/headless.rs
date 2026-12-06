@@ -208,6 +208,7 @@ fn trace_settings(opts: &RenderOptions3d) -> TraceSettings {
         spp: opts.spp,
         seed: opts.seed,
         denoise: opts.denoise,
+        adaptive: opts.adaptive,
         ..TraceSettings::default()
     }
 }

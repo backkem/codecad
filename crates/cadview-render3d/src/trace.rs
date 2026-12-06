@@ -73,7 +73,19 @@ pub struct TraceSettings {
     /// default here, so tests see the raw estimate; `cad.render` turns it
     /// on for presentation renders.
     pub denoise: bool,
+    /// Adaptive sampling: stop a pixel once the standard error of its mean
+    /// luminance is within this share of the mean (plus 5 % of the
+    /// luminance of a white surface in the open, for dark pixels), after at
+    /// least [`ADAPTIVE_MIN_SAMPLES`] samples or an eighth of `spp`. 0 (the
+    /// default here) samples every pixel `spp` times.
+    pub adaptive: f64,
 }
+
+/// The fewest samples before adaptive sampling may stop a pixel.
+pub const ADAPTIVE_MIN_SAMPLES: u32 = 32;
+
+/// The adaptive sampling target `cad.render` uses: 2 % standard error.
+pub const DEFAULT_ADAPTIVE: f64 = 0.02;
 
 impl Default for TraceSettings {
     fn default() -> Self {
@@ -87,6 +99,7 @@ impl Default for TraceSettings {
             max_bounces: 64,
             clamp: 10.0,
             denoise: false,
+            adaptive: 0.0,
         }
     }
 }
@@ -697,8 +710,13 @@ impl PathTracer {
             spp: s.spp.max(1),
             ..s
         };
-        if (old.seed, old.max_bounces, old.clamp, old.denoise)
-            != (s.seed, s.max_bounces, s.clamp, s.denoise)
+        if (
+            old.seed,
+            old.max_bounces,
+            old.clamp,
+            old.denoise,
+            old.adaptive,
+        ) != (s.seed, s.max_bounces, s.clamp, s.denoise, s.adaptive)
         {
             self.reset();
         }
@@ -706,6 +724,12 @@ impl PathTracer {
 
     pub fn settings(&self) -> TraceSettings {
         self.settings
+    }
+
+    /// Does the shader sum the per-pixel guides (for the denoiser or
+    /// adaptive sampling)?
+    fn guides(&self) -> bool {
+        self.settings.denoise || self.settings.adaptive > 0.0
     }
 
     /// Where the last frame's time went.
@@ -818,7 +842,7 @@ impl PathTracer {
         if frame.clip_mode == cadview_core::scene3d::ClipMode::All {
             flags |= 4;
         }
-        if self.settings.denoise {
+        if self.guides() {
             flags |= 8;
         }
         let sweep_on = frame.ground.is_some() && frame.environment.dome.sweep;
@@ -901,14 +925,22 @@ impl PathTracer {
         } else {
             0.0
         };
-        push_f32(&mut g, &[clamp as f32, haze as f32, 0.0, 0.0]);
+        let adaptive = self.settings.adaptive.max(0.0);
+        push_f32(
+            &mut g,
+            &[clamp as f32, haze as f32, adaptive as f32, white as f32],
+        );
         let instances = frame
             .items
             .iter()
             .filter(|it| !it.mesh.triangles.is_empty())
             .count() as u32;
         // y: the ground's material, after the items' (flag 128).
-        push_u32(&mut g, &[instances, frame.items.len() as u32, 0, 0]);
+        let min_samples = ADAPTIVE_MIN_SAMPLES.max(self.settings.spp / 8);
+        push_u32(
+            &mut g,
+            &[instances, frame.items.len() as u32, min_samples, 0],
+        );
         for i in 0..MAX_CLIP_PLANES {
             let c = frame
                 .clip_planes
@@ -1123,6 +1155,7 @@ impl PathTracer {
             }
         }
         let materials = Self::materials(frame);
+        let guides = self.guides();
         let textures = crate::texture::GpuTextures::ensure(
             &mut self.textures,
             device,
@@ -1167,11 +1200,11 @@ impl PathTracer {
             mapped_at_creation: false,
         });
         let denoise = self.settings.denoise;
-        // The denoiser's guides: a placeholder when it is off (the shader
-        // does not touch it then).
+        // The denoiser's guides (adaptive sampling uses them too): a
+        // placeholder when neither is on (the shader does not touch it then).
         let aux = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("render3d_trace_aux"),
-            size: if denoise {
+            size: if guides {
                 w as u64 * h as u64 * AUX_SIZE
             } else {
                 AUX_SIZE
@@ -1385,7 +1418,7 @@ impl Renderer3d for PathTracer {
                 .map(|it| it.mesh.triangles.len())
                 .sum()
         };
-        let per_pixel = if self.settings.denoise { AUX_SIZE } else { 16 };
+        let per_pixel = if self.guides() { AUX_SIZE } else { 16 };
         if (tris * TRI_SIZE) as u64 > limit || w as u64 * h as u64 * per_pixel > limit {
             return Err(Render3dError::InvalidOptions(format!(
                 "the scene ({tris} triangles at {w}x{h}) exceeds the device's {limit}-byte buffer limit"

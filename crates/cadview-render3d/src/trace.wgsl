@@ -38,9 +38,12 @@ struct Globals {
     // Ground albedo, w: ground height.
     ground: vec4<f32>,
     // x: clamp on the luminance of indirect contributions (0 = none),
-    // y: aerial haze distance of the directly seen ground (0 = none).
+    // y: aerial haze distance of the directly seen ground (0 = none),
+    // z: adaptive sampling's relative error target (0 = off; flag 8 on),
+    // w: the luminance of a white surface in the open (its error floor).
     misc: vec4<f32>,
-    // x: instances, y: the ground's material (flag 128).
+    // x: instances, y: the ground's material (flag 128), z: samples before
+    // adaptive sampling may stop a pixel.
     counts: vec4<u32>,
     clip: array<vec4<f32>, 4>,
     // The studio sweep (flag 16): rgb the radiance of the open, lit ground;
@@ -1817,8 +1820,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         a3 = aux[4u * pixel + 3u];
     }
     let seed = pcg(g.params.x);
+    let tol = g.misc.z;
     for (var k = 0u; k < g.size.w; k++) {
         let sample = g.size.z + k;
+        // Adaptive sampling: a pixel stops once the standard error of its
+        // mean luminance is within `tol` of the mean (plus a floor of 5 % of
+        // white, for dark pixels). Decided before each sample from the
+        // pixel's own sums, so the image does not depend on how the samples
+        // are split into passes.
+        if (tol > 0.0 && sum.w >= f32(g.counts.z)) {
+            let n = sum.w;
+            let m = lum(sum.rgb) / n;
+            let v = max(a3.w / n - m * m, 0.0);
+            if (sqrt(v / n) <= tol * (m + 0.05 * g.misc.w)) {
+                break;
+            }
+        }
         rng = pcg(pixel ^ pcg(sample ^ seed));
         radiance = vec3<f32>(0.0);
         direct_light = vec3<f32>(0.0);
@@ -1839,7 +1856,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             a0 += vec4<f32>(aux_albedo, l * l);
             a1 += vec4<f32>(aux_normal, aux_hit);
             a2 += vec4<f32>(aux_pos * aux_hit, aux_fp * aux_hit);
-            a3 += vec4<f32>(dl, 0.0);
+            // w: the second moment of luminance, for adaptive sampling.
+            let lr = lum(r);
+            a3 += vec4<f32>(dl, lr * lr);
         }
     }
     accum[pixel] = sum;

@@ -63,6 +63,10 @@ pub struct RenderOptions3d {
     /// raw estimate, which tests compare with closed forms); `cad.render`
     /// turns it on.
     pub denoise: bool,
+    /// Adaptive sampling's error target
+    /// ([`crate::trace::TraceSettings::adaptive`]); 0 (the default here)
+    /// for none. `cad.render` uses [`crate::trace::DEFAULT_ADAPTIVE`].
+    pub adaptive: f64,
 }
 
 impl Default for RenderOptions3d {
@@ -76,6 +80,7 @@ impl Default for RenderOptions3d {
             spp: crate::trace::DEFAULT_SPP,
             seed: 0,
             denoise: false,
+            adaptive: 0.0,
         }
     }
 }

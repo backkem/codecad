@@ -82,7 +82,24 @@ struct Stats {
     /// Animation-frame callbacks run (drawn or not).
     ticks: u64,
     started_at: f64,
+    /// When the view first had geometry to build a scene from (a bake that
+    /// arrived, or the page's kernel): the end of the wait.
+    geometry_at: Option<f64>,
+    /// From the view's start to [`Self::geometry_at`] (ms): waiting for the
+    /// server's bake (and a script running on the document) or the kernel.
+    wait_ms: Option<f64>,
+    /// From geometry arrival to the first frame presented (ms): the scene
+    /// build and the first draw.
     first_frame_ms: Option<f64>,
+    /// From the view's start to the first frame (ms): the two above.
+    start_to_frame_ms: Option<f64>,
+    /// CPU time of the last scene build (ms).
+    scene_ms: f64,
+    /// When the last scene build started; cleared by the next frame.
+    scene_started_at: Option<f64>,
+    /// From the start of the last scene build to the frame that showed it
+    /// (ms): what a re-run of the script costs the view.
+    scene_to_frame_ms: Option<f64>,
     /// CPU time of the last raster frame (ms), and its GPU time.
     raster_cpu_ms: f64,
     raster_gpu_ms: f64,
@@ -470,6 +487,12 @@ impl View3d {
         if self.built == Some(stamp) && self.scene.is_some() {
             return Ok(());
         }
+        let has_geometry = crate::kernel::is_kernel(&session.doc.solids) || session.bake.is_some();
+        let t0 = now_ms();
+        if has_geometry && self.stats.geometry_at.is_none() {
+            self.stats.geometry_at = Some(t0);
+            self.stats.wait_ms = Some(t0 - self.stats.started_at);
+        }
         // The document's own kernel when it has one; else its bake.
         let doc_with_bake;
         let (doc, base): (&Document, Value) = if crate::kernel::is_kernel(&session.doc.solids) {
@@ -525,6 +548,8 @@ impl View3d {
         self.stats.parts = built.parts;
         self.stats.triangles = built.triangles;
         self.stats.scene_builds += 1;
+        self.stats.scene_ms = now_ms() - t0;
+        self.stats.scene_started_at = Some(t0);
         self.scene = Some(scene);
         self.built = Some(stamp);
         Ok(())
@@ -613,8 +638,14 @@ impl View3d {
             }
         });
         self.stats.frames += 1;
+        let now = now_ms();
         if self.stats.first_frame_ms.is_none() {
-            self.stats.first_frame_ms = Some(now_ms() - self.stats.started_at);
+            let from = self.stats.geometry_at.unwrap_or(self.stats.started_at);
+            self.stats.first_frame_ms = Some(now - from);
+            self.stats.start_to_frame_ms = Some(now - self.stats.started_at);
+        }
+        if let Some(t) = self.stats.scene_started_at.take() {
+            self.stats.scene_to_frame_ms = Some(now - t);
         }
     }
 
@@ -846,7 +877,12 @@ impl View3d {
             "rasterFrames": s.raster_frames,
             "traceBatches": s.trace_batches,
             "ticks": s.ticks,
+            "waitMs": s.wait_ms,
             "firstFrameMs": s.first_frame_ms,
+            "startToFrameMs": s.start_to_frame_ms,
+            "sceneMs": s.scene_ms,
+            "sceneToFrameMs": s.scene_to_frame_ms,
+            "gpuMeshes": self.raster.as_ref().map_or(0, |r| r.cached_meshes()),
             "rasterCpuMs": s.raster_cpu_ms,
             "rasterGpuMs": s.raster_gpu_ms,
             "samples": samples,

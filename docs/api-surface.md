@@ -1244,7 +1244,7 @@ The 3D view, for a page's own canvas (the app's 2D/3D switch uses it):
 |--------|-------------|
 | `cad.view3d.start(canvas, sessionId, opts)` | Show a session's parts. `opts`: 3D `cad.render` options plus `quality` ("working" \| "presentation") and `spp`. Returns a key. WebGPU only. |
 | `cad.view3d.command(key, cmd)` | `{quality, view, projection, fit: true, orbit: [yaw, pitch], spp, traceScale: 1 \| 2, denoise, options, colours}`. `colours`: true shows the session's remembered colour options, false the plain grey look. |
-| `cad.view3d.stats(key)` | Frames drawn, samples and target, timings, camera, errors. |
+| `cad.view3d.stats(key)` | Frames drawn, samples and target, timings, camera, errors. `waitMs`: from the start to the arrival of geometry (the server's bake, a script running on the document included); `firstFrameMs`: from the arrival of geometry to the first frame; `startToFrameMs`: both; `sceneMs`: the last scene build; `sceneToFrameMs`: from the last scene build's start to the frame showing it. |
 | `cad.view3d.stop(key)` | Stop it. |
 | `cad.view3d.devices()` | GPU devices the page created (one is expected). |
 | `cad.sessions.loadBake(id, bytes, adopt)` | Load a `.bake3d`; `adopt`: the session takes its parts. |

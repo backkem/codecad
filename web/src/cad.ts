@@ -96,7 +96,21 @@ export interface View3dStats {
   traceBatches: number;
   /** Animation-frame callbacks run. */
   ticks: number;
+  /**
+   * From the view's start to the arrival of geometry (ms): the wait for the
+   * server's bake (and any script running on the document), or the kernel.
+   */
+  waitMs: number | null;
+  /** From the arrival of geometry to the first frame (ms). */
   firstFrameMs: number | null;
+  /** From the view's start to the first frame (ms): waitMs + firstFrameMs. */
+  startToFrameMs: number | null;
+  /** CPU time of the last scene build (ms). */
+  sceneMs: number;
+  /** From the start of the last scene build to the frame showing it (ms). */
+  sceneToFrameMs: number | null;
+  /** Meshes held on the GPU by the working render. */
+  gpuMeshes: number;
   rasterCpuMs: number;
   rasterGpuMs: number;
   /** Presentation: samples accumulated, and the target. */
@@ -553,6 +567,10 @@ export const cad = {
       if (!resp.ok) {
         throw new Error(`GET /api/bake3d: ${resp.status} ${await resp.text()}`);
       }
+      // How long the server waited for the document (a script running on
+      // it) and baked: "wait;dur=<ms>, bake;dur=<ms>".
+      const timing = resp.headers.get("server-timing");
+      if (timing) console.log(`[CodeCAD] 3D: server bake timing: ${timing}`);
       return new Uint8Array(await resp.arrayBuffer());
     },
   },

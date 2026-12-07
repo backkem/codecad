@@ -262,3 +262,5 @@ isometric view at night is the presentation render.
 ![Play tower at dusk](13-garden-night-dusk.png)
 
 ![Play tower at night](13-garden-night-night.png)
+
+![Play tower at night, isometric, path traced](13-garden-night-render.png)

@@ -3,9 +3,10 @@
 // hardware encodes the linear output).
 
 struct Resolve {
-    // width, height, -, -
+    // width, height, 1: divide by the pixel's sample count (accum.w; 0 for
+    // the denoiser's result, already a mean), -
     size: vec4<u32>,
-    // x: exposure / samples
+    // x: exposure
     scale: vec4<f32>,
 };
 
@@ -45,6 +46,8 @@ fn tone_map(c_in: vec3<f32>) -> vec3<f32> {
 fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let x = min(u32(pos.x), r.size.x - 1u);
     let y = min(u32(pos.y), r.size.y - 1u);
-    let c = accum[y * r.size.x + x].rgb * r.scale.x;
+    let a = accum[y * r.size.x + x];
+    let n = select(1.0, max(a.w, 1.0), r.size.z == 1u);
+    let c = a.rgb / n * r.scale.x;
     return vec4<f32>(tone_map(c), 1.0);
 }

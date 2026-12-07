@@ -701,8 +701,13 @@ impl View3d {
             .get_or_insert_with(|| PathTracer::new(&gpu.device));
         let denoise = self.denoise;
         let s = tracer.settings();
-        // Adaptive sampling as in `cad.render`.
-        let adaptive = cadview_render3d::trace::DEFAULT_ADAPTIVE;
+        // Adaptive sampling as the options ask (off by default, as in
+        // `cad.render`).
+        let adaptive = match self.options.get("adaptive") {
+            Some(serde_json::Value::Bool(true)) => cadview_render3d::trace::DEFAULT_ADAPTIVE,
+            Some(v) => v.as_f64().filter(|t| *t > 0.0).unwrap_or(0.0),
+            None => 0.0,
+        };
         if s.spp != spp || s.denoise != denoise || s.adaptive != adaptive {
             tracer.set_settings(TraceSettings {
                 spp,

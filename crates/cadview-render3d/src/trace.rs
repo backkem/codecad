@@ -74,18 +74,22 @@ pub struct TraceSettings {
     /// on for presentation renders.
     pub denoise: bool,
     /// Adaptive sampling: stop a pixel once the standard error of its mean
-    /// luminance is within this share of the mean (plus 5 % of the
-    /// luminance of a white surface in the open, for dark pixels), after at
-    /// least [`ADAPTIVE_MIN_SAMPLES`] samples or an eighth of `spp`. 0 (the
-    /// default here) samples every pixel `spp` times.
+    /// luminance, as the display shows it (exposed and through the sRGB
+    /// curve's slope at the mean), is within this many 8-bit levels, after
+    /// at least [`ADAPTIVE_MIN_SAMPLES`] samples or an eighth of `spp`. 0
+    /// (the default here) samples every pixel `spp` times.
     pub adaptive: f64,
 }
 
 /// The fewest samples before adaptive sampling may stop a pixel.
 pub const ADAPTIVE_MIN_SAMPLES: u32 = 32;
 
-/// The adaptive sampling target `cad.render` uses: 2 % standard error.
-pub const DEFAULT_ADAPTIVE: f64 = 0.02;
+/// The adaptive sampling target of `adaptive: true` in `cad.render`: a
+/// standard error of one display level. Off unless asked: on the example
+/// scenes (ex13 at night, ex14 by day, 480 x 320, 256 samples, lavapipe) it
+/// cut tracing time by 3 to 29 % while raising the error against a
+/// 1024-sample reference by 15 to 50 %, no better than fewer plain samples.
+pub const DEFAULT_ADAPTIVE: f64 = 1.0;
 
 impl Default for TraceSettings {
     fn default() -> Self {
@@ -754,11 +758,14 @@ impl PathTracer {
         let Some(st) = &self.state else {
             return Ok(Vec::new());
         };
-        let n = st.samples.max(1) as f32;
+        // Each pixel's own sample count (adaptive sampling stops some).
         Ok(
             read_vec4(gpu, &st.accum, st.width as u64 * st.height as u64)?
                 .into_iter()
-                .map(|c| [c[0] / n, c[1] / n, c[2] / n])
+                .map(|c| {
+                    let n = c[3].max(1.0);
+                    [c[0] / n, c[1] / n, c[2] / n]
+                })
                 .collect(),
         )
     }
@@ -928,7 +935,12 @@ impl PathTracer {
         let adaptive = self.settings.adaptive.max(0.0);
         push_f32(
             &mut g,
-            &[clamp as f32, haze as f32, adaptive as f32, white as f32],
+            &[
+                clamp as f32,
+                haze as f32,
+                adaptive as f32,
+                frame.exposure as f32,
+            ],
         );
         let instances = frame
             .items
@@ -1473,14 +1485,12 @@ impl Renderer3d for PathTracer {
         }
         // Resolve: mean, exposure, tone curve; from the denoiser's result
         // (already a mean) when it is on.
+        // The accumulation is divided by each pixel's own sample count
+        // (adaptive sampling stops some pixels early).
         let mut r = Vec::with_capacity(32);
-        push_u32(&mut r, &[w, h, 0, 0]);
-        let scale = if st.denoise.is_some() {
-            frame.exposure
-        } else {
-            frame.exposure / st.samples.max(1) as f64
-        };
-        push_f32(&mut r, &[scale as f32, 0.0, 0.0, 0.0]);
+        let per_pixel = u32::from(st.denoise.is_none());
+        push_u32(&mut r, &[w, h, per_pixel, 0]);
+        push_f32(&mut r, &[frame.exposure as f32, 0.0, 0.0, 0.0]);
         gpu.queue.write_buffer(&st.resolve_buf, 0, &r);
         let mut enc = gpu
             .device

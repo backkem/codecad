@@ -39,8 +39,8 @@ struct Globals {
     ground: vec4<f32>,
     // x: clamp on the luminance of indirect contributions (0 = none),
     // y: aerial haze distance of the directly seen ground (0 = none),
-    // z: adaptive sampling's relative error target (0 = off; flag 8 on),
-    // w: the luminance of a white surface in the open (its error floor).
+    // z: adaptive sampling's target, the standard error of a pixel in 8-bit
+    // display levels (0 = off; flag 8 on), w: the exposure (a factor).
     misc: vec4<f32>,
     // x: instances, y: the ground's material (flag 128), z: samples before
     // adaptive sampling may stop a pixel.
@@ -1824,15 +1824,18 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var k = 0u; k < g.size.w; k++) {
         let sample = g.size.z + k;
         // Adaptive sampling: a pixel stops once the standard error of its
-        // mean luminance is within `tol` of the mean (plus a floor of 5 % of
-        // white, for dark pixels). Decided before each sample from the
+        // mean luminance, as the display shows it (exposed, through the sRGB
+        // curve's slope at the mean; the tone curve only compresses), is
+        // within `tol` 8-bit levels. Decided before each sample from the
         // pixel's own sums, so the image does not depend on how the samples
         // are split into passes.
         if (tol > 0.0 && sum.w >= f32(g.counts.z)) {
             let n = sum.w;
             let m = lum(sum.rgb) / n;
             let v = max(a3.w / n - m * m, 0.0);
-            if (sqrt(v / n) <= tol * (m + 0.05 * g.misc.w)) {
+            let x = max(m * g.misc.w, 0.0031308);
+            let slope = 1.055 / 2.4 * pow(x, -0.5833333);
+            if (255.0 * slope * g.misc.w * sqrt(v / n) <= tol) {
                 break;
             }
         }

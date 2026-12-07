@@ -20,10 +20,9 @@ fn main() -> Result<(), String> {
         );
     }
     let mut opts = RenderOptions3d::default();
-    // As `cad.render`: presentation renders are denoised unless `--raw`,
-    // and sampled adaptively unless `--no-adaptive`.
+    // As `cad.render`: presentation renders are denoised unless `--raw`;
+    // adaptive sampling only with `--adaptive t`.
     let mut raw = false;
-    opts.adaptive = cadview_render3d::trace::DEFAULT_ADAPTIVE;
     let mut rest = args[2..].iter();
     while let Some(a) = rest.next() {
         let mut val = || rest.next().cloned().ok_or(format!("{a} needs a value"));

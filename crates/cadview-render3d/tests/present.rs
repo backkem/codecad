@@ -2729,3 +2729,41 @@ fn alpha_holes_pass_camera_and_shadow_rays() {
     );
     assert!(card < 0.2 * open, "the opaque half is the dark card");
 }
+
+/// Adaptive sampling on the studio scene at 256 samples, against the truth
+/// estimated from two 2048-sample references with other seeds
+/// ([`error_to_truth`]): it stops converged pixels early without moving the
+/// estimate (mean radiance within 1 % of the plain render's) and with an
+/// error at most 1.3 times the plain render's, and the same scene and seed
+/// still give the same bytes.
+#[test]
+fn adaptive_sampling_keeps_the_estimate() {
+    let test = "adaptive_sampling_keeps_the_estimate";
+    let s = studio_still_life();
+    let (w, h) = (160, 100);
+    let with = |spp: u32, seed: u32, adaptive: f64| RenderOptions3d {
+        seed,
+        adaptive,
+        ..opts(w, h, spp)
+    };
+    let Some(a) = radiance(test, &s, &with(2048, 11, 0.0)) else {
+        return;
+    };
+    let b = radiance(test, &s, &with(2048, 12, 0.0)).unwrap();
+    let plain = radiance(test, &s, &with(256, 0, 0.0)).unwrap();
+    let adaptive = radiance(test, &s, &with(256, 0, 1.0)).unwrap();
+    let mean = |r: &Radiance3d| r.pixels.iter().map(lin_mean).sum::<f64>() / r.pixels.len() as f64;
+    let (mp, ma) = (mean(&plain), mean(&adaptive));
+    let (ep, ea) = (
+        error_to_truth(&plain.pixels, &a.pixels, &b.pixels),
+        error_to_truth(&adaptive.pixels, &a.pixels, &b.pixels),
+    );
+    eprintln!(
+        "adaptive: mean {ma:.5} vs {mp:.5}; error to truth {ea:.5} vs {ep:.5}; trace {:.0} vs {:.0} ms",
+        adaptive.stats.trace_ms, plain.stats.trace_ms
+    );
+    assert!((ma - mp).abs() <= 0.01 * mp, "mean {ma} vs {mp}");
+    assert!(ea <= 1.3 * ep, "error {ea} vs {ep}");
+    let again = radiance(test, &s, &with(256, 0, 1.0)).unwrap();
+    assert_eq!(again.pixels, adaptive.pixels);
+}

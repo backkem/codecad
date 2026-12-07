@@ -497,11 +497,13 @@ fn rpc_call(state: &mut RunState, method: &str, args: &str) -> Result<String, St
         }
         "render" => {
             load_images(doc, &state.read_base, args)?;
-            crate::render::render_to_file(doc, args, &state.write_base).map(|v| v.to_string())
+            let args = crate::render::with_impostors(doc, args)?;
+            crate::render::render_to_file(doc, &args, &state.write_base).map(|v| v.to_string())
         }
         "bake3d" => {
             load_images(doc, &state.read_base, args)?;
-            crate::bake::bake_to_file(doc, args, &state.write_base).map(|v| v.to_string())
+            let args = crate::render::with_impostors(doc, args)?;
+            crate::bake::bake_to_file(doc, &args, &state.write_base).map(|v| v.to_string())
         }
         "loadDwg" => {
             let a: Value = serde_json::from_str(args).map_err(|e| e.to_string())?;

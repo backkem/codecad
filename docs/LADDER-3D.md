@@ -880,9 +880,24 @@ vertex.
   `cull`); the raster draws the chosen mesh and skips culled items; the
   tracer traces the full mesh of every item a frame keeps.
 
-Not yet: the impostor card baked from an object's own detailed level (a
-script gives the card for now); screen-size thresholds for authored levels
-(distances only); edges on coarse levels can show a few extra creases.
+- **Adaptive sampling** (`adaptive` option, off by default): a pixel stops
+  once its standard error in display levels is under the target, decided
+  per sample so the image does not depend on pass sizes. The resolve and
+  the radiance readback divide by each pixel's own count. Measured at 480 x
+  320, 256 spp, against 1024 spp, lavapipe: ex13 at night 35.4 s and 2.18
+  levels RMS plain, 25.0 s and 2.91 at a 1-level target; ex14 by day 31.4 s
+  and 0.78 plain, 27.8 s and 1.16. Fewer plain samples do as well, so it
+  stays opt-in. The denoiser at 64 spp: ex13 night 2.97 levels (raw 4.39);
+  ex14 2.04 (raw 1.60: it softens the grass cards' detail).
+- **Impostors**: a level `{impostor: true}` is one camera-facing card the
+  server renders from the object's detailed level (black and white
+  backgrounds, alpha from the difference), kept as a document image and
+  carried by bakes. A test tree of 80 balls: 180 k triangles near, 8 k at
+  the middle level, 2 beyond (the card).
+
+Not yet: screen-size thresholds for authored levels (distances only);
+impostors from one side only (the card turns, the picture does not); edges
+on coarse automatic levels can show a few extra creases.
 
 ### 3D in the browser: 3D2b's viewport and 3D5a's browser side (2026-11-18)
 

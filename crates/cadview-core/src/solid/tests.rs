@@ -1094,7 +1094,7 @@ fn authored_levels_draw_one_level_by_distance() {
             json!([{"select": near["id"], "upTo": 10, "far": 1}]),
             "unknown key",
         ),
-        (json!([{"upTo": 10}]), "one of select or cards"),
+        (json!([{"upTo": 10}]), "has one of select"),
         (json!([]), "non-empty"),
     ] {
         let e = super::scene::parts_scene(&d, &opts([0.0, -500.0, 0.0], bad.clone()), (100, 100))
@@ -1102,4 +1102,58 @@ fn authored_levels_draw_one_level_by_distance() {
             .unwrap();
         assert!(e.contains(says), "{bad}: {e}");
     }
+}
+
+/// An impostor level: core plans the render (the first level's parts, from
+/// the front, framed to their box) and rewrites the level as its card; a
+/// shell that renders nothing draws the source level instead.
+#[test]
+fn impostor_levels_plan_their_render_and_become_cards() {
+    let mut d = doc();
+    let tall = call(
+        &mut d,
+        "extrude",
+        json!({"profile": {"min": [0, 0], "max": [200, 100]}, "distance": 400}),
+    );
+    let simple = call(
+        &mut d,
+        "extrude",
+        json!({"profile": {"min": [0, 0], "max": [200, 100]}, "distance": 300}),
+    );
+    let o = json!({
+        "materials": {"default": {"color": "#336633"}},
+        "lods": [{"levels": [
+            {"select": tall["id"], "upTo": 1000},
+            {"select": simple["id"], "upTo": 5000},
+            {"impostor": {"pixels": 128}},
+        ]}],
+    });
+    let jobs = super::scene::impostor_jobs(&d, &o).unwrap();
+    assert_eq!(jobs.len(), 1);
+    let j = &jobs[0];
+    assert_eq!((j.group, j.level), (0, 2));
+    // From the most detailed level: 200 wide, 400 high.
+    assert_eq!(j.size, [200.0, 400.0]);
+    assert_eq!(j.pixels, (64, 128));
+    assert_eq!(j.base, super::types::Point3::new(100.0, 50.0, 0.0));
+    assert_eq!(j.options["select"], tall["id"]);
+    assert_eq!(j.options["camera"]["height"], json!(400.0));
+    assert!(j.options.get("lods").is_none());
+    assert_eq!(j.options["materials"], o["materials"]);
+    let cards = super::scene::with_impostor_cards(&o, &jobs);
+    let level = &cards["lods"][0]["levels"][2];
+    assert_eq!(level["cards"]["texture"], json!(j.name));
+    assert_eq!(level["cards"]["facing"], json!("camera-y"));
+    assert!(level.get("upTo").is_none());
+    // Not rendered: the far level draws the source level's part.
+    let far =
+        json!({"camera": {"eye": [100, -50000, 200], "target": [100, 50, 200]}, "lods": o["lods"]});
+    let ps = super::scene::parts_scene(&d, &far, (100, 100)).unwrap();
+    let f = crate::scene3d::build_frame(&ps.scene, 100, 100);
+    assert_eq!(f.items.iter().map(|i| i.index).collect::<Vec<_>>(), [0]);
+    // An impostor needs a level with parts before it.
+    let bad = json!({"lods": [{"levels": [{"impostor": true}]}]});
+    assert!(super::scene::impostor_jobs(&d, &bad)
+        .unwrap_err()
+        .contains("level with parts"));
 }

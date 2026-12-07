@@ -1159,6 +1159,17 @@ Example 14 (`examples/3d/14-garden-textures.js`) textures a brick wall,
 klinker paving and a trunk, and plants a lawn of 3 400 grass and flower
 cards and a tree whose crown is one card.
 
+#### Adaptive sampling
+
+`adaptive: true` in a presentation `cad.render` (or a target in 8-bit
+display levels, `adaptive: 0.5`; true is 1) stops each pixel once the
+standard error of its mean, as the display shows it (exposed, through the
+sRGB curve), is within the target, after at least 32 samples or an eighth
+of `spp`. The image stays deterministic. It is off by default: on the
+example scenes (480 x 320, 256 samples, a software GPU) it cut tracing time
+by 3 to 29 % and raised the error against a 1024-sample reference by 15 to
+50 %, which plain sampling at the same time would match.
+
 #### Levels of detail and culling
 
 The working render (and the 3D viewer) draws a part far away as a coarser
@@ -1181,10 +1192,21 @@ mesh, and leaves out what it cannot see, decided in core for each frame:
 const tree = cad.lod([
   { parts: detailedTree, upTo: 15000 },
   { parts: simpleTree, upTo: 60000 },
-  { cards: crownCard },            // beyond: one card (cad.cards entry)
+  { impostor: true },              // beyond: one card made from detailedTree
 ]);
 await cad.render({ view: "iso", lods: [tree] });
 ```
+
+  A level is parts, a `cards` entry (a card the script draws itself), or
+  an impostor: one upright camera-facing card that the server renders from
+  the object's first level with parts (its own detailed level): those parts
+  alone, from the front, orthographic and framed to their box, in the
+  scene's materials, on black and on white, the alpha from the difference.
+  `{impostor: {pixels: 384}}` sets the image's height (default 256). The
+  image is kept in the document under a name that hashes what it shows, so
+  each is rendered once, and a bake carries it like any image. A shell that
+  cannot render (a page with only the kernel) draws the detailed level
+  instead.
 
   A frame draws one level of each object and leaves the others' parts out,
   in both renders. The last level may have `upTo` too; beyond it the object

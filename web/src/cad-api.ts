@@ -469,18 +469,25 @@ export interface RenderOptions {
 
 /**
  * One level of an object with levels of detail: some of the drawn parts,
- * or a `cards` entry (an impostor: say a tree's crown as one card), drawn
+ * a `cards` entry (say a tree's crown as one card), or an impostor: one
+ * camera-facing card the server renders from the object's first (most
+ * detailed) level with parts (its image `pixels` high, default 256), drawn
  * while the camera is up to `upTo` mm from the object. The last level may
  * leave `upTo` out (any distance beyond); with it, the object disappears
  * beyond.
  */
 export type LodLevel =
   | { parts: PartTarget; upTo?: number }
-  | { cards: CardsSpec; upTo?: number };
+  | { cards: CardsSpec; upTo?: number }
+  | { impostor: true | { pixels?: number }; upTo?: number };
 
 /** One entry of the `lods` render option, as `cad.lod` returns it. */
 export interface LodSpec {
-  levels: ({ select: string | string[] | PartSelector; upTo?: number } | { cards: CardsSpec; upTo?: number })[];
+  levels: (
+    | { select: string | string[] | PartSelector; upTo?: number }
+    | { cards: CardsSpec; upTo?: number }
+    | { impostor: true | { pixels?: number }; upTo?: number }
+  )[];
 }
 
 /**
@@ -1368,6 +1375,7 @@ export function buildCadApi({
             call("cards", { ...l.cards });
             return { cards: l.cards, ...(l.upTo != null ? { upTo: l.upTo } : {}) };
           }
+          if ("impostor" in l) return { impostor: l.impostor, ...(l.upTo != null ? { upTo: l.upTo } : {}) };
           throw new Error(`cad.lod: level ${i} has parts or cards`);
         }),
       };

@@ -349,6 +349,7 @@ async fn handle_rpc_call(
             let bake = method == "bake3d";
             let done =
                 crate::registry::with_document_blocking(&registry, doc_key, false, move |doc| {
+                    let args = crate::render::with_impostors(doc, &args)?;
                     if bake {
                         crate::bake::bake_to_file(doc, &args, &base)
                     } else {

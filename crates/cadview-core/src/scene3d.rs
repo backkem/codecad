@@ -2552,7 +2552,7 @@ fn box_center(b: &Aabb3) -> Point3 {
     )
 }
 
-fn union_box(a: &Aabb3, b: &Aabb3) -> Aabb3 {
+pub(crate) fn union_box(a: &Aabb3, b: &Aabb3) -> Aabb3 {
     Aabb3::new(
         Point3::new(
             a.min.x.min(b.min.x),
@@ -3028,10 +3028,12 @@ fn frame_items<'a>(
         if let Some(m) = memory.as_deref_mut() {
             m.groups.insert(g, keep);
         }
+        // Items of the other levels, unless the kept level has them too.
+        let kept = &group.levels[keep].0;
         for (l, (members, _)) in group.levels.iter().enumerate() {
             if l != keep {
                 for &i in members {
-                    if let Some(h) = hidden.get_mut(i) {
+                    if let Some(h) = hidden.get_mut(i).filter(|_| !kept.contains(&i)) {
                         *h = true;
                     }
                 }

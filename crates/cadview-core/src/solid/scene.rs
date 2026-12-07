@@ -695,6 +695,195 @@ fn add_cards_entry(
     Ok(start..scene.items.len())
 }
 
+/// The level an impostor at `levels[l]` is made from: the first level
+/// with parts (`select`; the most detailed), and that selector.
+fn impostor_source<'v>(
+    levels: &'v [Value],
+    l: usize,
+    what: &str,
+) -> Result<(usize, &'v Value), String> {
+    levels[..l]
+        .iter()
+        .enumerate()
+        .find_map(|(i, v)| v.get("select").map(|s| (i, s)))
+        .ok_or_else(|| format!("{what}: an impostor needs a level with parts before it"))
+}
+
+/// Pixels high of an impostor's image unless it says (`{impostor:
+/// {pixels}}`).
+pub const IMPOSTOR_PIXELS: u32 = 256;
+
+/// One impostor card a shell renders: a far level of an object made from
+/// its detailed level. The shell draws `options` (a 3D `cad.render`
+/// options object: the detailed level's parts alone, from the front,
+/// orthographic, framed to their box) at `pixels`, once on black and once
+/// on white, takes the alpha from the difference, keeps the image as
+/// `name` (`Document::add_image`) and passes [`with_impostor_cards`]'s
+/// options on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImpostorJob {
+    /// Which `lods` entry and level.
+    pub group: usize,
+    pub level: usize,
+    pub options: Value,
+    pub pixels: (u32, u32),
+    /// The card's width and height (mm): the box's x and z extents.
+    pub size: [f64; 2],
+    /// The middle of the card's bottom edge: the box's centre at its
+    /// bottom.
+    pub base: Point3,
+    /// The image's name: a hash of what it shows, so a shell renders each
+    /// once and a bake carries it.
+    pub name: String,
+}
+
+/// The impostor levels of the `lods` option (`{impostor: true | {pixels},
+/// upTo?}`), each made from the object's first level with parts.
+pub fn impostor_jobs(doc: &Document, o: &Value) -> Result<Vec<ImpostorJob>, String> {
+    let Some(Value::Array(groups)) = o.get("lods") else {
+        return Ok(Vec::new());
+    };
+    let mut jobs = Vec::new();
+    let mut by_id: Option<std::collections::HashMap<_, _>> = None;
+    for (g, group) in groups.iter().enumerate() {
+        let Some(Value::Array(levels)) = group.get("levels") else {
+            continue;
+        };
+        for (l, level) in levels.iter().enumerate() {
+            let Some(imp) = level.get("impostor") else {
+                continue;
+            };
+            let what = format!("lods[{g}].levels[{l}]");
+            let pixels = match imp {
+                Value::Bool(true) => IMPOSTOR_PIXELS,
+                Value::Object(m) => match m.get("pixels") {
+                    None | Some(Value::Null) => IMPOSTOR_PIXELS,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|p| (16..=1024).contains(p))
+                        .ok_or_else(|| format!("{what}: impostor pixels is 16 to 1024"))?
+                        as u32,
+                },
+                _ => return Err(format!("{what}: impostor is true or {{pixels}}")),
+            };
+            let (_, sel) = impostor_source(levels, l, &what)?;
+            let ids = crate::dispatch_3d::select_parts_value(doc, sel)
+                .map_err(|e| format!("{what}: {e}"))?;
+            let solids = doc.solids.get()?;
+            let by_id = by_id.get_or_insert_with(|| doc.parts.iter().map(|p| (p.id, p)).collect());
+            let mut b: Option<Aabb3> = None;
+            for id in &ids {
+                let Some(p) = by_id.get(id) else {
+                    continue;
+                };
+                let pb = solids
+                    .bbox(&doc.part_defs, &doc.part_defs[&p.def], &p.placement)
+                    .map_err(|e| format!("{what}: part {}: {e}", part_key(p.id)))?;
+                b = Some(b.map_or(pb, |a| crate::scene3d::union_box(&a, &pb)));
+            }
+            let Some(b) = b else {
+                return Err(format!("{what}: the impostor's source level has no parts"));
+            };
+            let (dx, dz) = ((b.max.x - b.min.x).max(1e-6), (b.max.z - b.min.z).max(1e-6));
+            let c = Point3::new(
+                0.5 * (b.min.x + b.max.x),
+                0.5 * (b.min.y + b.max.y),
+                0.5 * (b.min.z + b.max.z),
+            );
+            let w = ((pixels as f64 * dx / dz).round() as u32).clamp(1, 2048);
+            // The look of the scene, the parts of the source level alone,
+            // seen square from the front.
+            let mut opts = o.as_object().cloned().unwrap_or_default();
+            for k in [
+                "lods",
+                "cards",
+                "ground",
+                "camera",
+                "view",
+                "projection",
+                "clip",
+                "clipMode",
+                "explode",
+                "background",
+                "fit",
+                "lights",
+                "portals",
+                "size",
+                "out",
+                "quality",
+                "spp",
+            ] {
+                opts.remove(k);
+            }
+            let reach = (b.max.y - b.min.y).max(dx).max(dz);
+            opts.insert("select".into(), sel.clone());
+            opts.insert("edges".into(), Value::Bool(false));
+            opts.insert("lod".into(), Value::Bool(false));
+            opts.insert("cull".into(), Value::Bool(false));
+            opts.insert(
+                "camera".into(),
+                serde_json::json!({
+                    "eye": [c.x, c.y - 2.0 * reach, c.z],
+                    "target": [c.x, c.y, c.z],
+                    "height": dz,
+                }),
+            );
+            let options = Value::Object(opts);
+            let name = format!(
+                "impostor-{:016x}.png",
+                fnv1a(format!("{options}{w}x{pixels}").as_bytes())
+            );
+            jobs.push(ImpostorJob {
+                group: g,
+                level: l,
+                options,
+                pixels: (w, pixels),
+                size: [dx, dz],
+                base: Point3::new(c.x, c.y, b.min.z),
+                name,
+            });
+        }
+    }
+    Ok(jobs)
+}
+
+/// `o` with each of `jobs`' impostor levels made into its card: `{cards:
+/// {texture: name, size, points: [base], facing: "camera-y"}, upTo}`.
+pub fn with_impostor_cards(o: &Value, jobs: &[ImpostorJob]) -> Value {
+    let mut out = o.clone();
+    for j in jobs {
+        let Some(level) = out
+            .get_mut("lods")
+            .and_then(|g| g.get_mut(j.group))
+            .and_then(|g| g.get_mut("levels"))
+            .and_then(|l| l.get_mut(j.level))
+        else {
+            continue;
+        };
+        let up_to = level.get("upTo").cloned();
+        let mut card = serde_json::json!({
+            "cards": {
+                "texture": j.name,
+                "size": j.size,
+                "points": [[j.base.x, j.base.y, j.base.z]],
+                "facing": "camera-y",
+            }
+        });
+        if let Some(u) = up_to {
+            card["upTo"] = u;
+        }
+        *level = card;
+    }
+    out
+}
+
+/// 64-bit FNV-1a: a hash that stays the same across builds.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 /// The `lods` render option: objects with levels of detail, each
 /// `{levels: [{select, upTo?} | {cards, upTo?}, ...]}`, nearest level
 /// first. A level is drawn while the camera is up to `upTo` mm from the
@@ -732,9 +921,11 @@ fn add_lods(
             };
             if let Some(k) = m
                 .keys()
-                .find(|k| !["select", "cards", "upTo"].contains(&k.as_str()))
+                .find(|k| !["select", "cards", "impostor", "upTo"].contains(&k.as_str()))
             {
-                return Err(format!("{what}: unknown key '{k}' (select, cards, upTo)"));
+                return Err(format!(
+                    "{what}: unknown key '{k}' (select, cards, impostor, upTo)"
+                ));
             }
             let up_to = match m.get("upTo") {
                 None | Some(Value::Null) if l + 1 == levels.len() => f64::INFINITY,
@@ -757,10 +948,20 @@ fn add_lods(
                     .iter()
                     .filter_map(|id| part_items.get(id).copied())
                     .collect(),
-                (None, Some(c)) => {
+                (None, Some(c)) if m.get("impostor").is_none() => {
                     add_cards_entry(scene, c, &format!("{what}.cards"), tex, total)?.collect()
                 }
-                _ => return Err(format!("{what} has one of select or cards")),
+                // An impostor a shell has not made into a card (one that
+                // renders does, see impostor_jobs): its source level's parts.
+                (None, None) if m.get("impostor").is_some() => {
+                    let (_, sel) = impostor_source(levels, l, &what)?;
+                    crate::dispatch_3d::select_parts_value(doc, sel)
+                        .map_err(|e| format!("{what}: {e}"))?
+                        .iter()
+                        .filter_map(|id| part_items.get(id).copied())
+                        .collect()
+                }
+                _ => return Err(format!("{what} has one of select, cards or impostor")),
             };
             out.push((items, up_to));
         }

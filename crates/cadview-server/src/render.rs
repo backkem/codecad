@@ -117,17 +117,16 @@ fn render_3d(
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("render: denoise is true or false".into()),
     };
-    // Adaptive sampling is on for presentation renders unless the script
-    // says `adaptive: false`, or gives its own error target.
+    // Adaptive sampling only when the script asks (`adaptive: true`, or a
+    // target in display levels): on the scenes measured it saved less time
+    // than the error it added would have cost in plain samples.
     let adaptive = match a.get("adaptive") {
-        None | Some(Value::Null) | Some(Value::Bool(true)) => {
-            cadview_render3d::trace::DEFAULT_ADAPTIVE
-        }
-        Some(Value::Bool(false)) => 0.0,
+        Some(Value::Bool(true)) => cadview_render3d::trace::DEFAULT_ADAPTIVE,
+        None | Some(Value::Null) | Some(Value::Bool(false)) => 0.0,
         Some(v) => v
             .as_f64()
-            .filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0)
-            .ok_or("render: adaptive is true, false or an error target between 0 and 1")?,
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .ok_or("render: adaptive is true, false or a target error in display levels (> 0)")?,
     };
     let opts3 = RenderOptions3d {
         size: opts.size,
@@ -220,6 +219,79 @@ fn render_3d(
         v["trace"] = t;
     }
     Ok(v)
+}
+
+/// Make the impostor cards the options' `lods` ask for
+/// (`cadview_core::solid::scene::impostor_jobs`): each source level drawn
+/// alone on black and on white by the working render, its alpha taken
+/// from the difference, kept in the document as an image. Returns the
+/// options with those levels made into cards (unchanged without any).
+#[cfg(feature = "gpu")]
+pub fn with_impostors(doc: &mut Document, args: &str) -> Result<String, String> {
+    use cadview_core::scene3d::{encode_srgb, srgb_to_linear};
+    let Ok(a) = serde_json::from_str::<Value>(args) else {
+        return Ok(args.to_string());
+    };
+    let jobs = cadview_core::solid::scene::impostor_jobs(doc, &a)?;
+    if jobs.is_empty() {
+        return Ok(args.to_string());
+    }
+    for job in &jobs {
+        if doc.images.contains_key(&job.name) {
+            continue;
+        }
+        let built = cadview_core::solid::scene::parts_scene(doc, &job.options, job.pixels)
+            .map_err(|e| format!("impostor: {e}"))?;
+        let (w, h) = job.pixels;
+        let on = |bg: [u8; 3]| {
+            cadview_render3d::render_rgba(
+                &built.scene,
+                &cadview_render3d::RenderOptions3d {
+                    size: [w, h],
+                    background: Some(bg),
+                    fit: built.fit,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| format!("impostor: {e}"))
+        };
+        let (black, white) = (on([0, 0, 0])?, on([255, 255, 255])?);
+        let mut rgba = vec![0u8; black.rgba.len()];
+        for ((o, b), wh) in rgba
+            .chunks_exact_mut(4)
+            .zip(black.rgba.chunks_exact(4))
+            .zip(white.rgba.chunks_exact(4))
+        {
+            // On black a pixel is alpha * colour; on white, that plus
+            // 1 - alpha (in linear light).
+            let lb: [f64; 3] = std::array::from_fn(|k| srgb_to_linear(b[k]));
+            let lw: [f64; 3] = std::array::from_fn(|k| srgb_to_linear(wh[k]));
+            let alpha = (1.0 - (0..3).map(|k| lw[k] - lb[k]).sum::<f64>() / 3.0).clamp(0.0, 1.0);
+            if alpha > 0.5 / 255.0 {
+                for k in 0..3 {
+                    o[k] = encode_srgb((lb[k] / alpha).min(1.0));
+                }
+            }
+            o[3] = (alpha * 255.0).round() as u8;
+        }
+        let png = cadview_render::encode_png(&rgba, w, h).map_err(|e| format!("impostor: {e}"))?;
+        doc.add_image(&job.name, &png)?;
+    }
+    Ok(cadview_core::solid::scene::with_impostor_cards(&a, &jobs).to_string())
+}
+
+/// Without a GPU, impostors cannot be made: an error if the options ask for
+/// any.
+#[cfg(not(feature = "gpu"))]
+pub fn with_impostors(doc: &mut Document, args: &str) -> Result<String, String> {
+    let Ok(a) = serde_json::from_str::<Value>(args) else {
+        return Ok(args.to_string());
+    };
+    if cadview_core::solid::scene::impostor_jobs(doc, &a)?.is_empty() {
+        Ok(args.to_string())
+    } else {
+        Err("impostor: this server was built without the gpu feature".into())
+    }
 }
 
 #[cfg(not(feature = "gpu"))]

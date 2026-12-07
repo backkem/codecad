@@ -403,6 +403,55 @@ cad.render({ camera: { eye: [0, -3000, 800], target: [0, 0, 800], height: 2000, 
   `examples/3d/lib/views.js` arranges them in first or third angle and
   draws a sheet. `v.open` must be empty (else some silhouette is missing).
 
+### Lights, textures, cards and levels of detail
+
+```js
+const mat = await cad.use("materials");
+// Dusk or night: lamps in lumens, glowing parts by `emission`; the housing a
+// lamp sits in casts shadow, its glass lets the light through
+cad.render({ camera, quality: "presentation", environment: "night", exposure: 12,
+  materials: mat.option(), out: "night.png",
+  lights: [
+    { kind: "point", position: [0, -100, 1830], power: 250, color: "#ffb46b" },
+    { kind: "spot", position: [0, 0, 3000], direction: [0, 0, -1], angle: 40, power: 400 },
+    { kind: "string", path: [[0, 0, 2300], [2500, 0, 2300]], spacing: 200, sag: 120, powerPerBulb: 5 },
+  ] })
+// Image textures: no UVs, a projection (box, planar, cylinder) at one repeat's size
+const materials = { attr: "material", map: {
+  brick: { map: "textures/brick.png", normalMap: "textures/brick-normal.png", scale: [225, 150] },
+  paving: { map: "textures/klinker.png", projection: "planar", space: "world", scale: [410, 210] },
+  bark: { map: "textures/bark.png", projection: "cylinder", scale: [300, 600] },
+} };
+// Alpha cards: thousands of grass tufts in one entry; transparent pixels are holes
+const grass = cad.cards({ texture: "textures/grass.png", size: [220, 330], points, jitter: 40 });
+// Levels of detail per object, by camera distance (mm); the far one a card the
+// server renders from the detailed level
+const tree = cad.lod([{ parts: detailedTree, upTo: 15000 }, { parts: simpleTree, upTo: 60000 },
+                      { impostor: true }]);
+cad.render({ view: "iso", materials, cards: [grass], lods: [tree], out: "garden.png" });
+```
+
+- Light is in real units: lamps in lumens and the environment's sun and
+  sky. Pick `exposure` (stops) for the scene: about 7 to 8 at dusk, 12 at
+  night. A lamp must sit inside its fixture's glass, not inside the opaque
+  housing; check it with `inside3d`. A night shot needs more samples:
+  256 for a preview, 1024 for a final image.
+- Image paths are relative to the script and read when the scene is
+  rendered or baked; a bake carries its images. A map turns the base colour
+  white unless the material also gives `color` (which then tints).
+  `space: "world"` runs one pattern across several parts (paving slabs).
+- Cards are upright and turn toward the camera (`facing: "camera-y"`), or
+  face it fully (`"camera"`, a crown seen from above), or take a fixed
+  normal. Put a level's cards in its `cad.lod` entry, not also in `cards`.
+- The working render culls what is outside the view or under a pixel and
+  draws far parts as coarser meshes, both on by default (`lod: false`,
+  `cull: false` to compare). Its result's `lod` says how much each saved.
+  The presentation render traces full detail.
+- Model many repeated things (trees, stakes, flower clumps) as `copy3d`
+  copies of a few definitions: renders share one mesh per definition.
+- `adaptive: true` in a presentation render stops converged pixels early.
+  It is off by default: it rarely beats taking fewer samples.
+
 ### Viewport
 
 ```js

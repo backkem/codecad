@@ -1370,13 +1370,24 @@ export function buildCadApi({
         throw new Error("cad.lod: levels is a non-empty list");
       return {
         levels: levels.map((l, i) => {
-          if ("parts" in l) return { select: normalizePartTarget(l.parts), ...(l.upTo != null ? { upTo: l.upTo } : {}) };
+          if ("parts" in l)
+            return {
+              select: normalizePartTarget(l.parts),
+              ...(l.upTo != null ? { upTo: l.upTo } : {}),
+            };
           if ("cards" in l) {
             call("cards", { ...l.cards });
-            return { cards: l.cards, ...(l.upTo != null ? { upTo: l.upTo } : {}) };
+            return {
+              cards: l.cards,
+              ...(l.upTo != null ? { upTo: l.upTo } : {}),
+            };
           }
-          if ("impostor" in l) return { impostor: l.impostor, ...(l.upTo != null ? { upTo: l.upTo } : {}) };
-          throw new Error(`cad.lod: level ${i} has parts or cards`);
+          if ("impostor" in l)
+            return {
+              impostor: l.impostor,
+              ...(l.upTo != null ? { upTo: l.upTo } : {}),
+            };
+          throw new Error(`cad.lod: level ${i} has parts, cards or impostor`);
         }),
       };
     },

@@ -1519,7 +1519,7 @@ mod tests {
     fn layouts_match_the_shader() {
         assert_eq!(GLOBALS_SIZE, 528);
         assert_eq!(INSTANCE_SIZE, 144);
-        assert_eq!(MATERIAL_SIZE, 144);
+        assert_eq!(MATERIAL_SIZE, 208);
         assert_eq!(std::mem::size_of::<[f32; 12]>(), TRI_SIZE);
         let b = Aabb {
             lo: [0.0; 3],

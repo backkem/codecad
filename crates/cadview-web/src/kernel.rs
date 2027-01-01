@@ -15,6 +15,7 @@
 //! rather than storing parts no kernel checked.
 
 use crate::session::SESSIONS;
+use crate::{repaint, reply};
 use cadview_core::solid::remote::{
     NotLoaded, RemoteEvaluator, Transport, NOT_LOADED, WIRE_VERSION,
 };
@@ -65,21 +66,17 @@ pub(crate) fn is_kernel(env: &SolidEnv) -> bool {
 fn install(env: SolidEnv, replace_kernel: bool) {
     *PAGE_ENV.lock().unwrap() = Some(env.clone());
     let mut reg = SESSIONS.lock().unwrap();
-    let mut wake = Vec::new();
+    let mut changed = Vec::new();
     for (id, s) in reg.sessions.iter_mut() {
         if replace_kernel || !is_kernel(&s.doc.solids) {
             s.doc.solids = env.clone();
             s.doc_rev += 1;
             s.render_dirty = true;
-            wake.push(id.clone());
+            changed.push(id.clone());
         }
     }
-    for (key, sid) in &reg.renderers {
-        if wake.contains(sid) {
-            if let Some(f) = reg.repaint_fns.get(key) {
-                f.call();
-            }
-        }
+    for id in &changed {
+        repaint::wake_session(&reg, id);
     }
 }
 
@@ -117,7 +114,7 @@ pub fn kernel_connect() -> String {
             install(env, true);
             serde_json::json!({ "ok": true, "kernel": name }).to_string()
         }
-        Err(e) => serde_json::json!({ "error": e }).to_string(),
+        Err(e) => reply::error(e),
     }
 }
 

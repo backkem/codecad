@@ -319,7 +319,7 @@ class CodecadViewer extends HTMLElement {
     }
     await wasmReady;
 
-    session_create(this.sessionId);
+    session_create(this.sessionId, false);
     session_use(this.sessionId);
     this.initialized = true;
 

@@ -1,8 +1,15 @@
 //! Session registry: per-document state (document, sync, camera, render
 //! caches, hidden layers) and the global registry the exports operate on.
 
+#[cfg(all(target_arch = "wasm32", feature = "vello-renderer"))]
+use crate::colours::View3dColours;
 use crate::egui_render::RenderCache;
+#[cfg(any(test, target_arch = "wasm32"))]
+use cadview_core::ids;
 use cadview_core::render::{Camera, CameraCmd};
+#[cfg(any(test, target_arch = "wasm32"))]
+use cadview_core::sync::is_empty_update;
+#[cfg(any(test, target_arch = "wasm32", feature = "embed-dwg"))]
 use cadview_core::sync::SyncDoc;
 use cadview_core::Document;
 use std::collections::HashMap;
@@ -10,14 +17,16 @@ use std::sync::{LazyLock, Mutex};
 
 pub(crate) type SessionId = String;
 pub(crate) type RendererKey = String;
-// CanvasId removed: renderers now receive HtmlCanvasElement directly.
 
 /// Per-document session. Bundles all state for one open drawing.
-#[allow(dead_code)]
 pub(crate) struct DocumentSession {
     pub(crate) doc: Document,
+    #[cfg(any(test, target_arch = "wasm32", feature = "embed-dwg"))]
     pub(crate) sync: SyncDoc,
-    pub(crate) sync_sv_before: Option<Vec<u8>>,
+    /// The sync state before the first edit that was not sent yet; `None`
+    /// when there is nothing to send.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    unsent_since: Option<Vec<u8>>,
     pub(crate) hidden_layers: Vec<String>,
     pub(crate) camera_cmd: Option<CameraCmd>,
     pub(crate) camera: Camera,
@@ -34,101 +43,18 @@ pub(crate) struct DocumentSession {
     pub(crate) render_dirty: bool,
     /// A prebaked 3D scene: the geometry the 3D view shows while the page
     /// has no kernel (see `cadview_core::solid::baked`).
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) bake: Option<SessionBake>,
     /// The 3D view's colour look, kept here so it outlives the view: a view
     /// that is started again (2D and back, another tab and back) shows the
     /// same look.
+    #[cfg(all(target_arch = "wasm32", feature = "vello-renderer"))]
     pub(crate) colours: View3dColours,
-}
-
-/// The render options that make the 3D view's colour look.
-#[allow(dead_code)]
-pub(crate) const COLOUR_KEYS: [&str; 3] = ["materials", "environment", "ground"];
-
-/// The colour look of a session's 3D view: the last `materials`,
-/// `environment` and `ground` options sent to it, and whether they show
-/// (colour) or not (plain grey).
-#[derive(Default)]
-#[allow(dead_code)]
-pub(crate) struct View3dColours {
-    /// The last value sent for each of [`COLOUR_KEYS`] (null clears one).
-    options: serde_json::Map<String, serde_json::Value>,
-    /// `None`: never chosen, the options apply as sent (and a bake's own
-    /// as baked). `Some(false)`: plain grey, over a bake's own too.
-    on: Option<bool>,
-    /// Bumped on every change, so views rebuild their scene.
-    pub(crate) rev: u64,
-}
-
-#[allow(dead_code)]
-impl View3dColours {
-    /// Move the colour keys out of `options` (a view's start options or a
-    /// command's) into this memory. Sending a colour option shows colour.
-    pub(crate) fn take_from(&mut self, options: &mut serde_json::Value) {
-        let Some(o) = options.as_object_mut() else {
-            return;
-        };
-        let mut changed = false;
-        for k in COLOUR_KEYS {
-            match o.remove(k) {
-                None => {}
-                Some(serde_json::Value::Null) => {
-                    changed |= self.options.remove(k).is_some();
-                }
-                Some(v) => {
-                    self.options.insert(k.to_string(), v);
-                    self.on = Some(true);
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.rev += 1;
-        }
-    }
-
-    /// Choose colour (true) or plain grey (false).
-    pub(crate) fn set_on(&mut self, on: bool) {
-        if self.on != Some(on) {
-            self.on = Some(on);
-            self.rev += 1;
-        }
-    }
-
-    /// Lay the look over the options a scene is built from (a bake's
-    /// options merged with the view's).
-    pub(crate) fn apply(&self, opts: &mut serde_json::Value) {
-        let Some(o) = opts.as_object_mut() else {
-            return;
-        };
-        if self.on == Some(false) {
-            for k in COLOUR_KEYS {
-                o.insert(k.to_string(), serde_json::Value::Null);
-            }
-        } else {
-            for (k, v) in &self.options {
-                o.insert(k.clone(), v.clone());
-            }
-        }
-    }
-
-    /// (colour shows, there is colour to show) over a bake's `base`
-    /// options.
-    pub(crate) fn state(&self, base: &serde_json::Value) -> (bool, bool) {
-        let in_base = COLOUR_KEYS.iter().any(|k| {
-            !matches!(
-                base.get(*k),
-                None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false))
-            )
-        });
-        let available = !self.options.is_empty() || in_base;
-        (available && self.on != Some(false), available)
-    }
 }
 
 /// A loaded bake and the solid environment over it (its own cache). Read
 /// by the wasm exports and the 3D view only.
-#[allow(dead_code)]
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) struct SessionBake {
     pub(crate) baked: cadview_core::solid::baked::Baked,
     pub(crate) env: cadview_core::solid::SolidEnv,
@@ -137,11 +63,14 @@ pub(crate) struct SessionBake {
 }
 
 impl DocumentSession {
-    pub(crate) fn new(client_id: u64) -> Self {
+    /// A session only this page edits: its ids are plain numbers.
+    pub(crate) fn new() -> Self {
         Self {
             doc: Document::new(),
-            sync: SyncDoc::new(client_id),
-            sync_sv_before: None,
+            #[cfg(any(test, target_arch = "wasm32", feature = "embed-dwg"))]
+            sync: SyncDoc::with_random_id(),
+            #[cfg(any(test, target_arch = "wasm32"))]
+            unsent_since: None,
             hidden_layers: Vec::new(),
             camera_cmd: None,
             camera: Camera::new(),
@@ -151,16 +80,96 @@ impl DocumentSession {
             render_dirty: false,
             doc_rev: 0,
             cache: RenderCache::new(),
+            #[cfg(any(test, target_arch = "wasm32"))]
             bake: None,
+            #[cfg(all(target_arch = "wasm32", feature = "vello-renderer"))]
             colours: View3dColours::default(),
         }
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl DocumentSession {
+    /// A session that other peers edit too: the ids it gives out carry a
+    /// random tag, so they never meet another peer's (see
+    /// `cadview_core::ids`).
+    pub(crate) fn shared() -> Self {
+        let mut s = Self::new();
+        let tag = ids::tag_from_client_id(s.sync.client_id());
+        s.doc.set_id_tag(tag);
+        s
+    }
+
+    /// Run a `cad_call` on the document. An edit stays pending until
+    /// [`Self::take_unsent`]. Returns the result and whether the document
+    /// changed.
+    pub(crate) fn call(&mut self, method: &str, args: &str) -> Result<(String, bool), String> {
+        let before = self.sync.state_vector();
+        let (result, update) = self.sync.apply_mutation(&mut self.doc, method, args)?;
+        let changed = !update.is_empty();
+        if changed {
+            self.unsent_since.get_or_insert(before);
+            self.doc_rev += 1;
+            self.render_dirty = true;
+        }
+        Ok((result, changed))
+    }
+
+    /// The edits made since the last call, as one update for the other
+    /// peers. Empty when there are none.
+    pub(crate) fn take_unsent(&mut self) -> Vec<u8> {
+        let Some(since) = self.unsent_since.take() else {
+            return Vec::new();
+        };
+        // The server does not confirm an update that says nothing (an empty
+        // file loaded into an empty session), so it is not worth sending.
+        self.sync
+            .encode_diff(&since)
+            .ok()
+            .filter(|update| !is_empty_update(update))
+            .unwrap_or_default()
+    }
+
+    /// Apply an update from another peer. Returns whether there was
+    /// anything in it; if not, nothing is rebuilt or redrawn.
+    pub(crate) fn receive(&mut self, update: &[u8]) -> Result<bool, String> {
+        if is_empty_update(update) {
+            return Ok(false);
+        }
+        self.sync.apply_update(update).map_err(|e| e.to_string())?;
+        let was_empty = self.doc.entities.is_empty();
+        // The page's solid environment (a kernel, when loaded) and id tag
+        // are this peer's own: they survive the rebuild.
+        self.doc.replace_keeping_solids(self.sync.to_document());
+        self.doc_rev += 1;
+        self.render_dirty = true;
+        if was_empty && !self.doc.entities.is_empty() {
+            self.camera_cmd = Some(CameraCmd::FitAll);
+        }
+        Ok(true)
+    }
+
+    /// Replace the document with a DWG file's content; like an edit, it is
+    /// pending until [`Self::take_unsent`].
+    pub(crate) fn load_dwg(&mut self, data: &[u8]) -> Result<(), String> {
+        let doc =
+            cadview_core::load_dwg_bytes(data).map_err(|e| format!("DWG parse failed: {e}"))?;
+        let before = self.sync.state_vector();
+        self.sync.populate_from_document(&doc);
+        self.unsent_since.get_or_insert(before);
+        self.doc.replace_keeping_solids(doc);
+        self.doc_rev += 1;
+        self.cache = RenderCache::new();
+        self.initialized = false; // trigger auto-fit
+        self.camera_cmd = Some(CameraCmd::FitAll);
+        self.render_dirty = true;
+        Ok(())
     }
 
     /// Load a prebaked 3D scene. With `adopt`, the document takes the
     /// bake's parts and definitions (a viewer showing a file); without, the
     /// bake only supplies geometry for the parts the document already has
     /// (the app, whose parts arrive by sync).
-    #[allow(dead_code)]
     pub(crate) fn load_bake(
         &mut self,
         bytes: &[u8],
@@ -191,18 +200,6 @@ impl DocumentSession {
     }
 }
 
-/// Callback to schedule a render frame for a specific canvas.
-/// SAFETY: WASM is single-threaded, so Send is always safe.
-#[allow(dead_code)]
-pub(crate) struct RepaintFn(pub(crate) Box<dyn Fn() + 'static>);
-unsafe impl Send for RepaintFn {}
-#[allow(dead_code)]
-impl RepaintFn {
-    pub(crate) fn call(&self) {
-        (self.0)();
-    }
-}
-
 /// Global session registry. Single static, replaces all per-document statics.
 pub(crate) struct SessionRegistry {
     pub(crate) sessions: HashMap<SessionId, DocumentSession>,
@@ -210,11 +207,6 @@ pub(crate) struct SessionRegistry {
     pub(crate) js_target: Option<SessionId>,
     /// Map of renderer_key -> session_id for active renderers.
     pub(crate) renderers: HashMap<RendererKey, SessionId>,
-    /// Repaint callbacks per renderer_key. Renderers register on start.
-    #[allow(dead_code)]
-    pub(crate) repaint_fns: HashMap<RendererKey, RepaintFn>,
-    /// Monotonic counter for Yrs client IDs (each session needs a unique one).
-    pub(crate) next_client_id: u64,
 }
 
 impl SessionRegistry {
@@ -223,8 +215,6 @@ impl SessionRegistry {
             sessions: HashMap::new(),
             js_target: None,
             renderers: HashMap::new(),
-            repaint_fns: HashMap::new(),
-            next_client_id: 100, // start at 100 to avoid conflict with server (1)
         }
     }
 }
@@ -245,10 +235,9 @@ mod tests {
 
     // Helper: create a session in a registry, returns the client_id assigned.
     fn create_session(reg: &mut SessionRegistry, id: &str) -> u64 {
-        let client_id = reg.next_client_id;
-        reg.next_client_id += 1;
-        reg.sessions
-            .insert(id.to_string(), DocumentSession::new(client_id));
+        let session = DocumentSession::new();
+        let client_id = session.sync.client_id();
+        reg.sessions.insert(id.to_string(), session);
         if reg.js_target.is_none() {
             reg.js_target = Some(id.to_string());
         }
@@ -413,6 +402,77 @@ mod tests {
         assert_eq!(sb.doc.entities.len(), 0);
     }
 
+    const LINE: &str = r#"{"start":[0,0],"end":[50,0]}"#;
+
+    #[test]
+    fn two_pages_that_draw_at_once_end_up_the_same() {
+        let (mut a, mut b) = (DocumentSession::shared(), DocumentSession::shared());
+        assert_ne!(a.sync.client_id(), b.sync.client_id());
+        for s in [&mut a, &mut b] {
+            s.call("addLine", LINE).unwrap();
+        }
+        let (ua, ub) = (a.take_unsent(), b.take_unsent());
+        assert!(a.receive(&ub).unwrap());
+        assert!(b.receive(&ua).unwrap());
+        let ids = |s: &DocumentSession| s.doc.entities.iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids(&a).len(), 2);
+        assert_eq!(ids(&a), ids(&b));
+        // The tag outlives the rebuild.
+        assert_ne!(ids::tag(a.doc.next_id()), 0);
+    }
+
+    #[test]
+    fn only_edits_are_pending_and_only_once() {
+        let mut s = DocumentSession::new();
+        assert!(s.call("addLine", LINE).unwrap().1);
+        assert!(s.call("addCircle", "{}").is_err());
+        assert!(!is_empty_update(&s.take_unsent()));
+        assert!(s.take_unsent().is_empty());
+
+        // A query leaves nothing to send, also once something was deleted
+        // (every encoded update then lists the deletions).
+        s.call("remove", r#"{"target":"e_1"}"#).unwrap();
+        s.take_unsent();
+        let rev = s.doc_rev;
+        assert!(!s.call("entities", "{}").unwrap().1);
+        assert!(s.take_unsent().is_empty());
+        assert_eq!(s.doc_rev, rev);
+    }
+
+    #[test]
+    fn a_loaded_dwg_reaches_the_other_peers() {
+        let mut source = Document::new();
+        cadview_core::cad_call(&mut source, "addLine", LINE).unwrap();
+        let dwg = cadview_core::export_dwg_bytes(&source).unwrap();
+
+        let (mut a, mut b) = (DocumentSession::shared(), DocumentSession::shared());
+        a.call("addCircle", r#"{"center":[5,5],"radius":3}"#)
+            .unwrap();
+        b.receive(&a.take_unsent()).unwrap();
+        a.load_dwg(&dwg).unwrap();
+        b.receive(&a.take_unsent()).unwrap();
+        assert_eq!(a.doc.entities.len(), 1);
+        assert_eq!(b.doc.entities.len(), 1);
+        assert!(a.load_dwg(b"not a dwg").is_err());
+        assert!(a.take_unsent().is_empty());
+
+        // An empty file empties the document everywhere.
+        let empty = cadview_core::export_dwg_bytes(&Document::new()).unwrap();
+        a.load_dwg(&empty).unwrap();
+        b.receive(&a.take_unsent()).unwrap();
+        assert!(b.doc.entities.is_empty());
+    }
+
+    #[test]
+    fn an_empty_update_rebuilds_nothing() {
+        let mut s = DocumentSession::new();
+        let rev = s.doc_rev;
+        assert!(!s.receive(&[0, 0]).unwrap());
+        assert!(!s.receive(&[]).unwrap());
+        assert!(s.receive(b"garbage").is_err());
+        assert_eq!(s.doc_rev, rev);
+    }
+
     #[test]
     fn camera_per_session() {
         let mut reg = fresh_registry();
@@ -462,78 +522,5 @@ mod tests {
         assert!(s.load_bake(&bad_version, true).unwrap_err().contains("99"));
         assert!(s.bake.is_none());
         assert_eq!(s.doc_rev, rev);
-    }
-
-    // ── 3D view colour look ──
-
-    use serde_json::{json, Value};
-
-    #[test]
-    fn colour_options_are_remembered_and_taken_out() {
-        let mut c = View3dColours::default();
-        let mut sent = json!({"materials": {"attr": "m"}, "ground": true, "exposure": 1});
-        c.take_from(&mut sent);
-        // Only the colour keys move; the rest stays with the view.
-        assert_eq!(sent, json!({"exposure": 1}));
-        assert_eq!(c.state(&json!({})), (true, true));
-
-        // A view started again (fresh options) gets them back.
-        let mut opts = json!({"view": "iso"});
-        c.apply(&mut opts);
-        assert_eq!(
-            opts,
-            json!({"view": "iso", "materials": {"attr": "m"}, "ground": true})
-        );
-    }
-
-    #[test]
-    fn grey_hides_and_colour_restores() {
-        let mut c = View3dColours::default();
-        c.take_from(&mut json!({"environment": "studio"}));
-        let rev = c.rev;
-        c.set_on(false);
-        assert!(c.rev > rev);
-        assert_eq!(c.state(&json!({})), (false, true));
-        // Grey nulls every colour key, over a bake's own too.
-        let mut opts = json!({"materials": {"attr": "baked"}});
-        c.apply(&mut opts);
-        assert_eq!(
-            opts,
-            json!({"materials": null, "environment": null, "ground": null})
-        );
-
-        c.set_on(true);
-        let mut opts = json!({});
-        c.apply(&mut opts);
-        assert_eq!(opts, json!({"environment": "studio"}));
-        // The same choice twice changes nothing.
-        let rev = c.rev;
-        c.set_on(true);
-        assert_eq!(c.rev, rev);
-    }
-
-    #[test]
-    fn sending_colour_shows_it_and_null_forgets_it() {
-        let mut c = View3dColours::default();
-        c.take_from(&mut json!({"ground": true}));
-        c.set_on(false);
-        c.take_from(&mut json!({"materials": {"attr": "m"}}));
-        assert_eq!(c.state(&Value::Null), (true, true));
-        c.take_from(&mut json!({"materials": null, "ground": null}));
-        assert_eq!(c.state(&Value::Null), (false, false));
-    }
-
-    #[test]
-    fn untouched_look_leaves_options_alone() {
-        let c = View3dColours::default();
-        let mut opts = json!({"materials": {"attr": "baked"}});
-        c.apply(&mut opts);
-        assert_eq!(opts, json!({"materials": {"attr": "baked"}}));
-        // A bake's own colour counts as colour to show; ground false does not.
-        assert_eq!(
-            c.state(&json!({"materials": {"attr": "baked"}})),
-            (true, true)
-        );
-        assert_eq!(c.state(&json!({"ground": false})), (false, false));
     }
 }

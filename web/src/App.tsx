@@ -86,28 +86,25 @@ export function App() {
     }
   }
 
-  // Open a server document
+  // Open a server document, or go to its tab when it is open already
   function openDocument(docId: string) {
+    if (tabs.some((t) => t.id === docId)) {
+      activateTab(docId);
+      return;
+    }
     const label =
       docId
         .replace(/\.dwg$/i, "")
         .split("/")
         .pop() || docId;
-    let sessionId = docId;
-    let suffix = 1;
-    while (tabs.some((t) => t.id === sessionId)) {
-      suffix++;
-      sessionId = `${docId}#${suffix}`;
-    }
-    const displayLabel = suffix > 1 ? `${label} (${suffix})` : label;
     try {
-      cad.sessions.create(sessionId);
+      cad.sessions.create(docId);
     } catch (e) {
       console.warn("Failed to create session:", e);
       return;
     }
-    setTabs((prev) => [...prev, { id: sessionId, label: displayLabel }]);
-    activateTab(sessionId);
+    setTabs((prev) => [...prev, { id: docId, label }]);
+    activateTab(docId);
   }
 
   // New empty drawing

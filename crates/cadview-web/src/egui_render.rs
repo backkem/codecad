@@ -2,8 +2,6 @@
 //! eframe's Painter. egui only draws polylines and triangles, so each path
 //! is flattened (fills are triangulated) here and cached per path.
 
-#[cfg(target_arch = "wasm32")]
-use crate::session::RepaintFn;
 use crate::session::{RendererKey, SessionId, SESSIONS};
 use cadview_core::render::{display_list, CameraCmd, Paint, PathKey, SceneCache, View};
 use cadview_core::{flatten_bezpath_adaptive, triangulate_path};
@@ -95,42 +93,32 @@ pub(crate) fn start_egui_renderer(
     canvas: web_sys::HtmlCanvasElement,
     session_id: &str,
     renderer_key: &str,
-) -> String {
-    let session_id_owned = session_id.to_string();
-    let key_owned = renderer_key.to_string();
-
+) {
     let app = CadViewApp {
-        session_id: session_id_owned.clone(),
-        renderer_key: key_owned.clone(),
+        session_id: session_id.to_string(),
+        renderer_key: renderer_key.to_string(),
     };
 
-    let key_for_repaint = key_owned.clone();
+    let key = renderer_key.to_string();
     wasm_bindgen_futures::spawn_local(async move {
-        eframe::WebRunner::new()
+        let started = eframe::WebRunner::new()
             .start(
                 canvas,
                 eframe::WebOptions::default(),
                 Box::new(move |cc| {
                     // Register repaint callback so setLayerVisible can wake egui
                     let ctx = cc.egui_ctx.clone();
-                    let mut reg = SESSIONS.lock().unwrap();
-                    reg.repaint_fns.insert(
-                        key_for_repaint,
-                        RepaintFn(Box::new(move || {
-                            ctx.request_repaint();
-                        })),
-                    );
+                    crate::repaint::register(key, move || ctx.request_repaint());
                     Ok(Box::new(app))
                 }),
             )
-            .await
-            .expect("failed to start eframe renderer");
+            .await;
+        // A browser with neither WebGPU nor WebGL 2, for one.
+        if let Err(e) = started {
+            let text = "[CodeCAD] the fallback renderer could not start:";
+            web_sys::console::error_2(&text.into(), &e);
+        }
     });
-
-    format!(
-        r#"{{"ok":true,"key":"{}","session":"{}","renderer":"egui"}}"#,
-        renderer_key, session_id
-    )
 }
 
 // ── Renderer ──────────────────────────────────────────────────────────

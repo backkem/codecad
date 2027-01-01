@@ -7,7 +7,8 @@ declare module "cadview-wasm" {
   export function cad_call(method: string, args_json: string): string;
 
   // Session lifecycle
-  export function session_create(session_id: string): string;
+  /** shared: the session syncs, so its new ids carry this page's tag. */
+  export function session_create(session_id: string, shared: boolean): string;
   export function session_destroy(session_id: string): string;
   export function session_use(session_id: string): string;
   export function session_current(): string;
@@ -65,6 +66,7 @@ declare module "cadview-wasm" {
     session_id: string,
     remote_sv: Uint8Array,
   ): Uint8Array;
+  /** Edits since the last call, as one update; empty when there are none. */
   export function yrs_pending_update(session_id: string): Uint8Array;
 
   export default function init(): Promise<void>;

@@ -8,7 +8,8 @@
 //! Vello renderer, from cadview-render); each canvas owns only its
 //! surface, surface config, intermediate texture and blitter.
 
-use crate::session::{RepaintFn, SESSIONS};
+use crate::repaint;
+use crate::session::SESSIONS;
 use cadview_core::render::{build_display_list, Camera, CameraCmd, SceneCache, View};
 use cadview_render::context::{shared_local, SharedGpu};
 use std::cell::{Cell, RefCell};
@@ -126,14 +127,8 @@ pub fn start(canvas: HtmlCanvasElement, session_id: &str, renderer_key: &str) {
             let sched = Rc::clone(&schedule_frame);
             let rk = state.borrow().renderer_key.clone();
             let sid = state.borrow().session_id.clone();
-            let mut reg = SESSIONS.lock().unwrap();
-            reg.renderers.insert(rk.clone(), sid);
-            reg.repaint_fns.insert(
-                rk,
-                RepaintFn(Box::new(move || {
-                    sched();
-                })),
-            );
+            SESSIONS.lock().unwrap().renderers.insert(rk.clone(), sid);
+            repaint::register(rk, move || sched());
         }
 
         // Re-render on canvas resize (browser window resize, layout change)

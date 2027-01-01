@@ -20,7 +20,8 @@
 //! resolution, and it lowers the sample target so the image converges in
 //! about [`TRACE_BUDGET_MS`].
 
-use crate::session::{RepaintFn, SESSIONS};
+use crate::repaint;
+use crate::session::SESSIONS;
 use cadview_core::scene3d::{
     build_frame_with, Camera3d, FrameStats, LodMemory, NamedView, Projection, Scene3d,
 };
@@ -328,8 +329,7 @@ pub fn start(canvas: HtmlCanvasElement, session_id: &str, key: &str, options: Va
             let sched = schedule.clone();
             let mut reg = SESSIONS.lock().unwrap();
             reg.renderers.insert(key.clone(), session_id.clone());
-            reg.repaint_fns
-                .insert(key.clone(), RepaintFn(Box::new(move || sched())));
+            repaint::register(key.clone(), move || sched());
         }
         {
             let sched = schedule.clone();
@@ -405,7 +405,7 @@ fn merged(base: &Value, over: &Value) -> Value {
 }
 
 /// Change a session's colour look (no-op for a session that is gone).
-fn with_colours(session_id: &str, f: impl FnOnce(&mut crate::session::View3dColours)) {
+fn with_colours(session_id: &str, f: impl FnOnce(&mut crate::colours::View3dColours)) {
     let mut reg = SESSIONS.lock().unwrap();
     if let Some(s) = reg.sessions.get_mut(session_id) {
         f(&mut s.colours);
@@ -1134,10 +1134,7 @@ pub fn command(key: &str, c: &Value) -> Result<(), String> {
     })
     .ok_or_else(|| format!("no 3D view '{key}'"))?;
     r?;
-    let reg = SESSIONS.lock().unwrap();
-    if let Some(f) = reg.repaint_fns.get(key) {
-        f.call();
-    }
+    repaint::wake(key);
     Ok(())
 }
 

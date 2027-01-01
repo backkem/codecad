@@ -24,10 +24,6 @@ import init, {
   stop_renderer,
   view3d_command,
   view3d_stats,
-  yrs_apply_update,
-  yrs_encode_update,
-  yrs_pending_update,
-  yrs_state_vector,
 } from "cadview-wasm";
 import type {
   CadApi,
@@ -39,6 +35,15 @@ import type {
 } from "./cad-api";
 import { buildCadApi } from "./cad-api";
 import { KERNEL_HINT, type KernelInfo, loadKernel } from "./kernel";
+import {
+  flushAndWaitSync,
+  hasSyncServer,
+  rpcCall,
+  schedulePendingSync,
+  startSessionSync,
+  startSync,
+  stopSessionSync,
+} from "./sync";
 
 export type { CadApi, EntityJson, LayerInfo };
 
@@ -151,18 +156,6 @@ export interface DocumentInfo {
   layer_count?: number;
 }
 
-// ── Per-session sync state ──────────────────────────────────────────
-
-interface SessionSync {
-  writer: WritableStreamDefaultWriter<Uint8Array>;
-  reader: FrameReader;
-  /** Set to true when the sync stream is being torn down. */
-  closing: boolean;
-}
-
-/** Per-session sync streams. Key = session ID. */
-const _syncStreams = new Map<string, SessionSync>();
-
 /** Callback for renaming tabs (set by App.tsx). */
 let _onTabRenamed: ((sessionId: string, newLabel: string) => void) | null =
   null;
@@ -174,99 +167,17 @@ export function onTabRenamed(
   _onTabRenamed = cb;
 }
 
-// ── Internal helpers ─────────────────────────────────────────────────
-
-let _syncScheduled = false;
-function schedulePendingSync(): void {
-  if (_syncScheduled) return;
-  _syncScheduled = true;
-  queueMicrotask(flushPendingSync);
-}
-
-function flushPendingSync(): void {
-  _syncScheduled = false;
-  const sid = session_current();
-  if (!sid || sid === "null") return;
-  const sessionId = JSON.parse(sid) as string;
-  if (!sessionId) return;
-
-  const sync = _syncStreams.get(sessionId);
-  if (!sync || sync.closing) return;
-
-  const update = yrs_pending_update(sessionId);
-  if (update.byteLength > 0) {
-    writeMessage(sync.writer, update).catch((e) =>
-      console.warn(`[CodeCAD] Failed to send Yrs update for ${sessionId}:`, e),
-    );
-  }
-}
-
-async function flushAndWaitSync(): Promise<void> {
-  _syncScheduled = false;
-  const sid = session_current();
-  if (!sid || sid === "null") return;
-  const sessionId = JSON.parse(sid) as string;
-  if (!sessionId) return;
-
-  const sync = _syncStreams.get(sessionId);
-  if (!sync || sync.closing) return;
-
-  const update = yrs_pending_update(sessionId);
-  if (update.byteLength > 0) {
-    await writeMessage(sync.writer, update);
-    await new Promise((r) => setTimeout(r, 50));
-  }
-}
-
-// ── RPC over WebTransport ────────────────────────────────────────────
-
-let _transport: WebTransport | null = null;
-
-async function rpcCall(
-  method: string,
-  args: Record<string, unknown> = {},
-  docId?: string,
-): Promise<unknown> {
-  if (!_transport) throw new Error("No WebTransport connection");
-
-  const bidi = await _transport.createBidirectionalStream();
-  const writer = bidi.writable.getWriter();
-  const reader = new FrameReader(bidi.readable.getReader());
-
-  const msg = JSON.stringify({
-    method,
-    args,
-    ...(docId ? { doc_id: docId } : {}),
-  });
-  await writeMessage(writer, new TextEncoder().encode(msg));
-
-  const response = await reader.readMessage();
-  const result = JSON.parse(new TextDecoder().decode(response));
-
-  writer.close().catch(() => {});
-  return result;
-}
-
 // ── Session management ──────────────────────────────────────────────
 
 const sessions = {
   create(id: string): void {
-    const result = JSON.parse(session_create(id));
+    const result = JSON.parse(session_create(id, hasSyncServer()));
     if (result.error) throw new Error(result.error);
-    if (_transport) {
-      runYrsSyncForSession(_transport, id).catch((e: Error) => {
-        console.warn(`[CodeCAD] Sync failed for '${id}':`, e);
-      });
-    }
+    startSessionSync(id);
   },
 
   destroy(id: string): void {
-    const sync = _syncStreams.get(id);
-    if (sync) {
-      sync.closing = true;
-      sync.writer.close().catch(() => {});
-      _syncStreams.delete(id);
-    }
+    stopSessionSync(id);
     const result = JSON.parse(session_destroy(id));
     if (result.error) throw new Error(result.error);
   },
@@ -281,6 +192,7 @@ const sessions = {
   ): { ok: boolean; entities: number } {
     const result = JSON.parse(session_load_dwg(id, data));
     if (result.error) throw new Error(result.error);
+    schedulePendingSync();
     return result;
   },
 
@@ -400,6 +312,30 @@ function downloadBlob(
   URL.revokeObjectURL(url);
 }
 
+/**
+ * A server call on the current session's document. The server works on its
+ * own copy, so pending edits go first. The session is the one current at
+ * the call, whatever `useSession` does while it waits.
+ */
+async function rpcOnCurrent(
+  method: string,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const sid = cad.currentSession() ?? undefined;
+  await flushAndWaitSync(sid);
+  const result = (await rpcCall(method, args, sid)) as { error?: string };
+  // As in a script: a failed call throws.
+  if (result?.error) throw new Error(result.error);
+  return result;
+}
+
+/** A saved drawing's tab takes the name of its file. */
+function renameTabAfter(sessionId: string | null, path: string): void {
+  if (!sessionId || !_onTabRenamed) return;
+  const file = path.split("/").pop() || path;
+  _onTabRenamed(sessionId, file.replace(/\.[^.]+$/, "") || path);
+}
+
 // ── Build CAD API from shared definition ────────────────────────────
 
 const cadCore = buildCadApi({
@@ -412,12 +348,8 @@ const cadCore = buildCadApi({
     schedulePendingSync();
     return raw;
   },
-  rpc: (method, argsJson) => {
-    const sid = cad.currentSession();
-    return rpcCall(method, JSON.parse(argsJson), sid ?? undefined).then((r) =>
-      JSON.stringify(r),
-    );
-  },
+  rpc: async (method, argsJson) =>
+    JSON.stringify(await rpcOnCurrent(method, JSON.parse(argsJson))),
   readFile: null,
   // cad.use: the server reads the library (from its working directory,
   // like inline scripts); cad-api.ts runs it here.
@@ -463,17 +395,9 @@ export const cad = {
   // Falls back to browser download when no server is connected.
   save: async (path = "cadview-output.json") => {
     if (_serverAvailable) {
-      await flushAndWaitSync();
       const sid = cad.currentSession();
-      const result = await rpcCall("save", { path }, sid ?? undefined);
-      if (sid && _onTabRenamed) {
-        const name =
-          path
-            .replace(/\.[^.]+$/, "")
-            .split("/")
-            .pop() || path;
-        _onTabRenamed(sid, name);
-      }
+      const result = await rpcOnCurrent("save", { path });
+      renameTabAfter(sid, path);
       return result;
     }
     // Standalone: download JSON via browser
@@ -482,60 +406,43 @@ export const cad = {
     downloadBlob(json, path, "application/json");
     return { ok: true, path, entities: entities.length };
   },
-  saveDwg: async (path = "output.dwg") => {
+  saveDwg: async (path = "output.dwg", opts: { overlay?: string[] } = {}) => {
     if (_serverAvailable) {
-      await flushAndWaitSync();
       const sid = cad.currentSession();
-      const result = await rpcCall("saveDwg", { path }, sid ?? undefined);
-      if (sid && _onTabRenamed) {
-        const name =
-          path
-            .replace(/\.[^.]+$/, "")
-            .split("/")
-            .pop() || path;
-        _onTabRenamed(sid, name);
-      }
+      const result = await rpcOnCurrent("saveDwg", { ...opts, path });
+      renameTabAfter(sid, path);
       return result;
     }
     // Standalone: export DWG bytes via WASM and trigger browser download
+    if (opts.overlay != null) {
+      throw new Error(
+        "cad.saveDwg: overlay needs the CodeCAD server (it adds to the DWG file the document was opened from)",
+      );
+    }
     const sid = cad.currentSession();
     if (!sid) return { ok: false, error: "no session" };
     const bytes = export_dwg_bytes(sid);
     downloadBlob(bytes, path, "application/octet-stream");
     return { ok: true, path };
   },
-  // The server writes its copy of the document, so pending edits go first.
-  saveJson: async (path = "document.json") => {
-    await flushAndWaitSync();
-    return rpcCall("saveJson", { path }, cad.currentSession() ?? undefined);
-  },
+  saveJson: (path = "document.json") => rpcOnCurrent("saveJson", { path }),
   savePdf: async (path = "output.pdf", opts: SavePdfOptions = {}) => {
-    if (_serverAvailable) {
-      await flushAndWaitSync();
-      const sid = cad.currentSession();
-      return rpcCall("savePdf", { ...opts, path }, sid ?? undefined);
-    }
+    if (_serverAvailable) return rpcOnCurrent("savePdf", { ...opts, path });
     const sid = cad.currentSession();
     if (!sid) return { ok: false, error: "no session" };
     const bytes = export_pdf_bytes(sid, JSON.stringify(opts));
     downloadBlob(bytes, path, "application/pdf");
     return { ok: true, path };
   },
-  // Server-side PNG render. Flush pending sync first so the server sees
-  // the latest edits.
+  // Server-side PNG render.
   render: async (opts: RenderOptions = {}): Promise<RenderResult> => {
     if (!_serverAvailable) {
       throw new Error("cad.render needs the CodeCAD server");
     }
-    await flushAndWaitSync();
-    const sid = cad.currentSession();
-    const result = (await rpcCall(
-      "render",
-      { out: "render.png", ...opts },
-      sid ?? undefined,
-    )) as RenderResult & { error?: string };
-    if (result.error) throw new Error(result.error);
-    return result;
+    return (await rpcOnCurrent("render", {
+      out: "render.png",
+      ...opts,
+    })) as RenderResult;
   },
 
   // HTTP API
@@ -557,7 +464,7 @@ export const cad = {
       docId: string,
       opts: RenderOptions = {},
     ): Promise<Uint8Array> {
-      await flushAndWaitSync();
+      await flushAndWaitSync(docId);
       const token = window.__CADVIEW_TOKEN;
       const headers: Record<string, string> = {};
       if (token) headers.Authorization = `Bearer ${token}`;
@@ -575,179 +482,6 @@ export const cad = {
     },
   },
 };
-
-// ── WebTransport with auto-reconnect ─────────────────────────────────
-
-let _reconnectDelay = 1000;
-const MAX_RECONNECT_DELAY = 30_000;
-let _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-
-declare global {
-  interface Window {
-    __CADVIEW_WT_PORT?: number;
-    __CADVIEW_CERT_HASH?: Uint8Array;
-    __CADVIEW_TOKEN?: string;
-  }
-}
-
-async function connectWebTransport(): Promise<WebTransport | null> {
-  const port = window.__CADVIEW_WT_PORT;
-  const certHash = window.__CADVIEW_CERT_HASH;
-  if (!port || !certHash) return null;
-
-  const url = `https://localhost:${port}`;
-  console.log(`[CodeCAD] Connecting WebTransport to ${url}...`);
-
-  try {
-    const transport = new WebTransport(url, {
-      serverCertificateHashes: [
-        { algorithm: "sha-256", value: certHash.buffer as ArrayBuffer },
-      ],
-    });
-    await transport.ready;
-    console.log("[CodeCAD] WebTransport connected");
-    _transport = transport;
-    _reconnectDelay = 1000;
-
-    transport.closed
-      .then((info) => {
-        console.log("[CodeCAD] WebTransport closed:", info?.reason || "");
-        scheduleReconnect();
-      })
-      .catch((e: Error) => {
-        console.warn("[CodeCAD] WebTransport closed with error:", e.message);
-        scheduleReconnect();
-      });
-
-    return transport;
-  } catch (e) {
-    console.warn(`[CodeCAD] WebTransport failed: ${(e as Error).message}`);
-    return null;
-  }
-}
-
-function scheduleReconnect(): void {
-  _transport = null;
-  for (const [, sync] of _syncStreams) {
-    sync.closing = true;
-  }
-  _syncStreams.clear();
-  if (_reconnectTimer) return;
-  console.log(`[CodeCAD] Reconnecting in ${_reconnectDelay}ms...`);
-  _reconnectTimer = setTimeout(async () => {
-    _reconnectTimer = null;
-    const transport = await connectWebTransport();
-    if (transport) {
-      runYrsSyncForSession(transport, _initialSessionId).catch((e: Error) => {
-        console.error("[CodeCAD] Re-sync failed:", e);
-        scheduleReconnect();
-      });
-    } else {
-      _reconnectDelay = Math.min(_reconnectDelay * 2, MAX_RECONNECT_DELAY);
-      scheduleReconnect();
-    }
-  }, _reconnectDelay);
-}
-
-// ── Length-prefixed message framing ──────────────────────────────────
-
-async function writeMessage(
-  writer: WritableStreamDefaultWriter,
-  data: Uint8Array,
-): Promise<void> {
-  const frame = new Uint8Array(4 + data.byteLength);
-  new DataView(frame.buffer).setUint32(0, data.byteLength, false);
-  frame.set(data, 4);
-  await writer.write(frame);
-}
-
-class FrameReader {
-  private reader: ReadableStreamDefaultReader<Uint8Array>;
-  private buffer = new Uint8Array(0);
-
-  constructor(reader: ReadableStreamDefaultReader<Uint8Array>) {
-    this.reader = reader;
-  }
-
-  private async fill(needed: number): Promise<void> {
-    while (this.buffer.byteLength < needed) {
-      const { value, done } = await this.reader.read();
-      if (done) throw new Error("stream closed");
-      const chunk = new Uint8Array(
-        (value as Uint8Array).buffer ?? (value as Uint8Array),
-      );
-      const combined = new Uint8Array(
-        this.buffer.byteLength + chunk.byteLength,
-      );
-      combined.set(this.buffer);
-      combined.set(chunk, this.buffer.byteLength);
-      this.buffer = combined;
-    }
-  }
-
-  async readMessage(): Promise<Uint8Array> {
-    await this.fill(4);
-    const len = new DataView(
-      this.buffer.buffer,
-      this.buffer.byteOffset,
-    ).getUint32(0, false);
-    await this.fill(4 + len);
-    const msg = this.buffer.slice(4, 4 + len);
-    this.buffer = this.buffer.slice(4 + len);
-    return msg;
-  }
-}
-
-// ── Yrs sync over WebTransport ──────────────────────────────────────
-
-async function runYrsSyncForSession(
-  transport: WebTransport,
-  sessionId: string,
-): Promise<void> {
-  const bidi = await transport.createBidirectionalStream();
-  const writer = bidi.writable.getWriter();
-  const frameReader = new FrameReader(bidi.readable.getReader());
-
-  const header = JSON.stringify({ type: "document", id: sessionId });
-  await writeMessage(writer, new TextEncoder().encode(header));
-
-  const sv = yrs_state_vector(sessionId);
-  await writeMessage(writer, sv);
-
-  const serverUpdate = await frameReader.readMessage();
-  yrs_apply_update(sessionId, serverUpdate);
-
-  const serverSv = await frameReader.readMessage();
-
-  const ourUpdate = yrs_encode_update(sessionId, serverSv);
-  await writeMessage(writer, ourUpdate);
-
-  console.log(`[CodeCAD] Yrs sync complete for session '${sessionId}'`);
-
-  const syncState: SessionSync = {
-    writer,
-    reader: frameReader,
-    closing: false,
-  };
-  _syncStreams.set(sessionId, syncState);
-
-  listenForServerUpdates(sessionId, frameReader);
-}
-
-async function listenForServerUpdates(
-  sessionId: string,
-  frameReader: FrameReader,
-): Promise<void> {
-  for (;;) {
-    try {
-      const update = await frameReader.readMessage();
-      if (update.byteLength > 0) yrs_apply_update(sessionId, update);
-    } catch {
-      _syncStreams.delete(sessionId);
-      break;
-    }
-  }
-}
 
 // ── Init ─────────────────────────────────────────────────────────────
 
@@ -860,16 +594,9 @@ export async function initCad(): Promise<void> {
   }
   cad.useSession(initialDocId);
 
-  const transport = await connectWebTransport();
-  if (transport) {
-    console.log(`[CodeCAD] Server mode: syncing '${initialDocId}'`);
-    runYrsSyncForSession(transport, initialDocId).catch((e: Error) => {
-      console.error("[CodeCAD] Initial sync failed:", e);
-      scheduleReconnect();
-    });
-  } else if (window.__CADVIEW_WT_PORT) {
-    scheduleReconnect();
-  } else {
+  if (!hasSyncServer()) {
     console.log("[CodeCAD] Standalone mode: local WASM only");
+  } else if (await startSync()) {
+    console.log("[CodeCAD] Server mode: syncing open documents");
   }
 }

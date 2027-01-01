@@ -182,8 +182,8 @@ pub struct SceneCache {
     entity_count: usize,
     /// Paths of the document's own entities, by ID.
     direct_paths: HashMap<EntityId, Option<BezPath>>,
-    /// Paths of `expanded`, by index (expanded IDs are synthetic and could
-    /// collide with real ones, so they get their own table).
+    /// Paths of `expanded`, by index (an expanded entity carries the ID
+    /// of its source, so several share one and get their own table).
     expanded_paths: Vec<Option<BezPath>>,
     /// Bumped whenever the cached paths are thrown away.
     generation: u64,

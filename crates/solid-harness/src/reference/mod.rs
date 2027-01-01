@@ -1761,8 +1761,8 @@ fn offset_polygon_edge_lengths(pts: &[(f64, f64)], ccw: bool, offs: &[f64]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cadview_core::solid::corpus::prismatic;
     use cadview_core::solid::{NoTools, Vec3};
+    use solid_corpus::prismatic;
 
     fn is_in(r: &Reference, x: f64, y: f64, z: f64) -> bool {
         matches!(r.classify(Point3::new(x, y, z)), Class::Inside { .. })
@@ -1829,10 +1829,9 @@ mod tests {
 
     #[test]
     fn curved_corpus_points_classify_by_hand() {
-        use cadview_core::solid::corpus::curved;
-        let build = |e: cadview_core::solid::corpus::CorpusEntry| {
-            Reference::build(&e.parts[0].def, &e).expect("defined")
-        };
+        use solid_corpus::curved;
+        let build =
+            |e: solid_corpus::CorpusEntry| Reference::build(&e.parts[0].def, &e).expect("defined");
         // Rounded slab: the inner box starts 4 in; a corner column of
         // radius 4 about (4, 4) and a top-edge round about (y, z) = (4, 16).
         let r = build(curved::rounded_slab());

@@ -1,3 +1,7 @@
+//! Hatch lines: filling rings with a pattern of parallel lines, for DWG
+//! hatch patterns and for `addHatch`. Exact line segments, clipped to the
+//! rings; patterns too dense to be drawn are refused.
+
 use crate::geo;
 use crate::types::*;
 use kurbo::{Line, Point};

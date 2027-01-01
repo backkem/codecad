@@ -738,7 +738,7 @@ fn two_peers_converge_on_definitions_and_parts() {
     let mut db = b.to_document();
     assert_eq!(db.part_defs, da.part_defs);
     assert_eq!(db.parts, da.parts);
-    assert!(db.next_id() > db.max_used_id());
+    assert!(db.next_id() > db.max_used_counter());
     db.solids = fake_env();
     let pa = call(&mut da, "parts", json!({}));
     let pb = call(&mut db, "parts", json!({}));

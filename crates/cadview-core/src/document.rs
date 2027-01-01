@@ -1,5 +1,9 @@
+//! The [`Document`]: entities, layers, blocks, linetypes and solid parts,
+//! with undo, and its JSON and byte forms.
+
 use crate::attrs::Attrs;
 use crate::geo;
+use crate::ids;
 use crate::solid::{DefId, Part, PartDef, SolidEnv};
 use crate::tessellate::mirror_affine;
 use crate::types::*;
@@ -117,7 +121,6 @@ struct Snapshot {
     linetypes: HashMap<String, LinetypeDef>,
     part_defs: BTreeMap<DefId, PartDef>,
     parts: Vec<Part>,
-    next_id: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -128,7 +131,8 @@ pub struct Document {
     pub linetypes: HashMap<String, LinetypeDef>,
     /// Solid part definitions (feature trees, shape only), by id.
     pub part_defs: BTreeMap<DefId, PartDef>,
-    /// Placed parts in id order; several may share one definition.
+    /// Placed parts in draw order (`ids::draw_order`); several may share one
+    /// definition.
     pub parts: Vec<Part>,
     /// The evaluator a shell supplies for part geometry (`solid::eval`).
     /// Shell state: never synced, serialized or undone.
@@ -138,7 +142,10 @@ pub struct Document {
     /// cache like `solids`: never synced, serialized or undone; a bake
     /// carries the ones its options use.
     pub images: BTreeMap<String, std::sync::Arc<crate::texture::Image>>,
-    next_id: u64,
+    /// This peer's part of the ids it gives out, and the counter of the
+    /// next one (see `ids`).
+    id_tag: u32,
+    next_counter: u64,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
 }
@@ -182,7 +189,8 @@ impl Document {
             parts: Vec::new(),
             solids: SolidEnv::none(),
             images: BTreeMap::new(),
-            next_id: 1,
+            id_tag: 0,
+            next_counter: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -207,7 +215,6 @@ impl Document {
             linetypes: self.linetypes.clone(),
             part_defs: self.part_defs.clone(),
             parts: self.parts.clone(),
-            next_id: self.next_id,
         }
     }
 
@@ -218,7 +225,8 @@ impl Document {
         self.linetypes = snap.linetypes;
         self.part_defs = snap.part_defs;
         self.parts = snap.parts;
-        self.next_id = snap.next_id;
+        // The id counter stays where it is: an id given out since the
+        // snapshot may already be in use at another peer.
     }
 
     pub fn undo_depth(&self) -> usize {
@@ -248,14 +256,19 @@ impl Document {
     }
 
     /// Replace everything the document holds with `other`'s content, keeping
-    /// this document's solid environment (shell state). For loads that build
-    /// a fresh document (JSON, DWG, a rebuild from sync).
+    /// this document's solid environment (shell state) and its identity as a
+    /// peer: the id tag, and an id counter that never goes back (see `ids`).
+    /// For loads that build a fresh document (JSON, DWG, a rebuild from
+    /// sync).
     pub fn replace_keeping_solids(&mut self, other: Document) {
         let solids = std::mem::take(&mut self.solids);
         let images = std::mem::take(&mut self.images);
+        let (id_tag, next_counter) = (self.id_tag, self.next_counter);
         *self = other;
         self.solids = solids;
         self.images.extend(images);
+        self.id_tag = id_tag;
+        self.next_counter = self.next_counter.max(next_counter);
     }
 
     /// Decode an image file's bytes and keep it under `name` (the path a
@@ -269,13 +282,24 @@ impl Document {
         Ok(size)
     }
 
-    /// The largest id in use by an entity, a part or a definition (0 when
-    /// there is none).
-    pub fn max_used_id(&self) -> u64 {
-        let e = self.entities.iter().map(|e| e.id.0).max().unwrap_or(0);
-        let p = self.parts.iter().map(|p| p.id.0).max().unwrap_or(0);
-        let d = self.part_defs.keys().map(|d| d.0).max().unwrap_or(0);
-        e.max(p).max(d)
+    /// The largest id counter in use by an entity, a part or a definition,
+    /// over all peers' tags (0 when there is none).
+    pub fn max_used_counter(&self) -> u64 {
+        let entities = self.entities.iter().map(|e| e.id.0);
+        let parts = self.parts.iter().map(|p| p.id.0);
+        let defs = self.part_defs.keys().map(|d| d.0);
+        entities
+            .chain(parts)
+            .chain(defs)
+            .map(ids::counter)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Put entities and parts in draw order, the same on every peer.
+    pub(crate) fn sort_in_draw_order(&mut self) {
+        self.entities.sort_by_key(|e| ids::draw_order(e.id.0));
+        self.parts.sort_by_key(|p| ids::draw_order(p.id.0));
     }
 
     pub fn part(&self, id: EntityId) -> Option<&Part> {
@@ -291,19 +315,35 @@ impl Document {
         DefId(self.alloc_id().0)
     }
 
-    /// Set the next entity ID counter (used when restoring from external state).
+    /// The tag of the ids this copy gives out (see `ids`). 0, the default,
+    /// is for the server, scripts and files; a page that syncs sets its own.
+    pub fn set_id_tag(&mut self, tag: u32) {
+        assert!(tag <= ids::MAX_TAG, "id tag {tag} is out of range");
+        self.id_tag = tag;
+    }
+
+    pub fn id_tag(&self) -> u32 {
+        self.id_tag
+    }
+
+    /// Continue numbering at the counter of `id` (used when restoring from
+    /// external state). The tag stays this copy's own.
     pub fn set_next_id(&mut self, id: u64) {
-        self.next_id = id;
+        self.next_counter = ids::counter(id);
     }
 
     /// The id the next new entity, part or definition gets.
     pub fn next_id(&self) -> u64 {
-        self.next_id
+        ids::compose(self.id_tag, self.next_counter)
     }
 
     pub(crate) fn alloc_id(&mut self) -> EntityId {
-        let id = EntityId(self.next_id);
-        self.next_id += 1;
+        assert!(
+            self.next_counter <= ids::MAX_COUNTER,
+            "the document has run out of ids"
+        );
+        let id = EntityId(self.next_id());
+        self.next_counter += 1;
         id
     }
 
@@ -1021,13 +1061,13 @@ impl DrawEntity {
 
 /// Convert a single Text or MText entity into CurvePath entities.
 fn text_to_curve_entities(
+    id: EntityId,
     layer: &str,
     color: Option<Color>,
     text_str: &str,
     position: Point,
     height: f64,
     rotation: f64,
-    next_id: &mut u64,
 ) -> Vec<DrawEntity> {
     let paths = if rotation.abs() > 1e-6 {
         crate::text::text_to_paths_rotated(text_str, position.x, position.y, height, rotation)
@@ -1042,7 +1082,7 @@ fn text_to_curve_entities(
     let mut combined = kurbo::BezPath::new();
     let mut all_closed = true;
     for path in &paths {
-        for subpath in crate::dispatch::split_subpaths(path) {
+        for subpath in crate::geo::split_subpaths(path) {
             if subpath.elements().is_empty() {
                 continue;
             }
@@ -1053,10 +1093,9 @@ fn text_to_curve_entities(
     if combined.elements().is_empty() {
         return Vec::new();
     }
-    *next_id += 1;
     vec![DrawEntity {
         attrs: Default::default(),
-        id: EntityId(*next_id),
+        id,
         layer: layer.to_string(),
         color,
         linetype: None,
@@ -1074,15 +1113,38 @@ pub(crate) struct PlacedShape {
     pub shape: Shape,
     pub layer: String,
     pub color: Color,
+    /// `color` is its layer's: neither the shape nor an insert sets one.
+    pub by_layer: bool,
+    /// The definition's attributes, then the shape's, then the insert's
+    /// (a later one wins on equal keys).
+    pub attrs: Attrs,
 }
 
 /// The shapes of the block that `insert` (a `BlockInsert` entity) refers
 /// to, transformed to world space (translate, rotate, scale, insert-point
 /// offset) with layer and colour resolved: a shape keeps its own layer and
 /// its own non-white colour, otherwise it takes the insert's layer and
-/// colour, and failing that the layer's colour. Empty for any other entity
-/// and for an unknown block. Shared by the screen and PDF paths.
+/// colour, and failing that the layer's colour. An insert inside the block
+/// is replaced by its own block's shapes, to any depth. Empty for any other
+/// entity and for an unknown block. Shared by the screen and PDF paths and
+/// by selections.
 pub(crate) fn placed_block_shapes(doc: &Document, insert: &DrawEntity) -> Vec<PlacedShape> {
+    let mut placed = Vec::new();
+    place_block(doc, insert, Affine::IDENTITY, &mut Vec::new(), &mut placed);
+    placed
+}
+
+/// [`placed_block_shapes`] of an insert whose own coordinates `outer` takes
+/// to world space. The transforms are composed rather than applied to the
+/// nested insert, which could not hold a skew or a reflection. `open` names
+/// the blocks being placed: one that contains itself ends there.
+fn place_block<'a>(
+    doc: &'a Document,
+    insert: &DrawEntity,
+    outer: Affine,
+    open: &mut Vec<&'a str>,
+    placed: &mut Vec<PlacedShape>,
+) {
     let Shape::BlockInsert {
         block_name,
         position,
@@ -1091,35 +1153,51 @@ pub(crate) fn placed_block_shapes(doc: &Document, insert: &DrawEntity) -> Vec<Pl
         y_scale,
     } = &insert.shape
     else {
-        return Vec::new();
+        return;
     };
-    let Some(def) = doc.blocks.get(block_name) else {
-        return Vec::new();
+    let Some((name, def)) = doc.blocks.get_key_value(block_name) else {
+        return;
     };
-    let xform = Affine::translate((position.x, position.y))
+    if open.contains(&name.as_str()) {
+        return;
+    }
+    open.push(name);
+    let xform = outer
+        * Affine::translate((position.x, position.y))
         * Affine::rotate(*rotation)
         * Affine::scale_non_uniform(*x_scale, *y_scale)
         * Affine::translate((-def.insert_point.x, -def.insert_point.y));
-    def.shapes
-        .iter()
-        .map(|(shape, shape_layer, shape_color)| {
-            let layer = if shape_layer.is_empty() {
-                &insert.layer
-            } else {
-                shape_layer
-            };
-            let color = match (shape_color, insert.color) {
-                (Some(c), _) if *c != Color::WHITE => *c,
-                (_, Some(c)) => c,
-                _ => doc.layer_color(layer),
-            };
-            PlacedShape {
-                shape: shape.transformed(xform),
+    for (i, (shape, shape_layer, shape_color)) in def.shapes.iter().enumerate() {
+        let layer = if shape_layer.is_empty() {
+            &insert.layer
+        } else {
+            shape_layer
+        };
+        let color = shape_color.filter(|c| *c != Color::WHITE).or(insert.color);
+        let attrs = crate::attrs::layered(&[&def.attrs, def.shape_attrs(i), &insert.attrs]);
+        if matches!(shape, Shape::BlockInsert { .. }) {
+            let nested = DrawEntity {
+                id: insert.id,
                 layer: layer.clone(),
                 color,
-            }
-        })
-        .collect()
+                linetype: None,
+                lineweight: None,
+                transparency: 0,
+                shape: shape.clone(),
+                attrs,
+            };
+            place_block(doc, &nested, xform, open, placed);
+        } else {
+            placed.push(PlacedShape {
+                shape: shape.transformed(xform),
+                layer: layer.clone(),
+                color: color.unwrap_or_else(|| doc.layer_color(layer)),
+                by_layer: color.is_none(),
+                attrs,
+            });
+        }
+    }
+    open.pop();
 }
 
 /// Expand a Document's entities for rendering. Returns a list of synthetic
@@ -1131,20 +1209,21 @@ pub(crate) fn placed_block_shapes(doc: &Document, insert: &DrawEntity) -> Vec<Pl
 /// - Text / MText inside blocks: handled in a second pass after block
 ///   expansion so that block-internal labels become renderable curves.
 ///
+/// Each returned entity carries the id of the document entity it came from,
+/// so several may share one id.
+///
 /// The caller should render `doc.entities` (filtering out BlockInsert /
 /// Text / MText) plus the returned expanded list.
 pub fn expand_for_render(doc: &Document) -> Vec<DrawEntity> {
     let mut expanded = Vec::new();
-    let mut next_id = 900_000u64;
 
     for ent in &doc.entities {
         match &ent.shape {
             Shape::BlockInsert { .. } => {
                 for placed in placed_block_shapes(doc, ent) {
-                    next_id += 1;
                     expanded.push(DrawEntity {
                         attrs: Default::default(),
-                        id: EntityId(next_id),
+                        id: ent.id,
                         layer: placed.layer,
                         // Expanded entities are detached from layers, so
                         // they carry a concrete colour.
@@ -1163,13 +1242,7 @@ pub fn expand_for_render(doc: &Document) -> Vec<DrawEntity> {
                 rotation,
             } => {
                 expanded.extend(text_to_curve_entities(
-                    &ent.layer,
-                    ent.color,
-                    text,
-                    *position,
-                    *height,
-                    *rotation,
-                    &mut next_id,
+                    ent.id, &ent.layer, ent.color, text, *position, *height, *rotation,
                 ));
             }
             Shape::MText {
@@ -1180,13 +1253,7 @@ pub fn expand_for_render(doc: &Document) -> Vec<DrawEntity> {
                 ..
             } => {
                 expanded.extend(text_to_curve_entities(
-                    &ent.layer,
-                    ent.color,
-                    plain_text,
-                    *position,
-                    *height,
-                    *rotation,
-                    &mut next_id,
+                    ent.id, &ent.layer, ent.color, plain_text, *position, *height, *rotation,
                 ));
             }
             _ => {}
@@ -1204,13 +1271,7 @@ pub fn expand_for_render(doc: &Document) -> Vec<DrawEntity> {
                 rotation,
             } => {
                 text_curves.extend(text_to_curve_entities(
-                    &ent.layer,
-                    ent.color,
-                    text,
-                    *position,
-                    *height,
-                    *rotation,
-                    &mut next_id,
+                    ent.id, &ent.layer, ent.color, text, *position, *height, *rotation,
                 ));
             }
             Shape::MText {
@@ -1221,13 +1282,7 @@ pub fn expand_for_render(doc: &Document) -> Vec<DrawEntity> {
                 ..
             } => {
                 text_curves.extend(text_to_curve_entities(
-                    &ent.layer,
-                    ent.color,
-                    plain_text,
-                    *position,
-                    *height,
-                    *rotation,
-                    &mut next_id,
+                    ent.id, &ent.layer, ent.color, plain_text, *position, *height, *rotation,
                 ));
             }
             _ => {}
@@ -1271,7 +1326,8 @@ pub fn document_to_json(doc: &Document) -> Result<String, String> {
     let file = DocumentFile {
         format: DOCUMENT_FORMAT.to_string(),
         version: 1,
-        next_id: doc.next_id,
+        // The counter alone: the tag is this copy's, not the file's.
+        next_id: doc.next_counter,
         layers: doc.layers.clone(),
         linetypes: doc.linetypes.clone().into_iter().collect(),
         blocks: doc.blocks.clone().into_iter().collect(),
@@ -1306,7 +1362,7 @@ pub fn document_from_json(text: &str) -> Result<Document, String> {
     doc.entities = file.entities;
     doc.part_defs = file.part_defs.into_iter().map(|d| (d.id, d)).collect();
     doc.parts = file.parts;
-    doc.parts.sort_by_key(|p| p.id.0);
+    doc.sort_in_draw_order();
     if let Some(p) = doc
         .parts
         .iter()
@@ -1318,7 +1374,10 @@ pub fn document_from_json(text: &str) -> Result<Document, String> {
             crate::solid::part::def_key(p.def)
         ));
     }
-    doc.next_id = file.next_id.max(doc.max_used_id() + 1);
+    doc.next_counter = ids::counter(file.next_id).max(doc.max_used_counter() + 1);
+    if doc.next_counter > ids::MAX_COUNTER {
+        return Err("loadJson: the file's ids are too large to continue from".into());
+    }
     Ok(doc)
 }
 

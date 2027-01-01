@@ -8,7 +8,7 @@
 //!
 //! Ids: parts take their numbers from the document's one id counter, the
 //! same one 2D entities use, so a number is never both an entity and a
-//! part. They print as `p_<n>`; definitions print as `d_<n>`; entities stay
+//! part (how numbers are made: `ids.rs`). They print as `p_<n>`; definitions print as `d_<n>`; entities stay
 //! `e_<n>`. A part id given where an entity is expected (or the other way
 //! round) fails to parse instead of picking something else.
 //!

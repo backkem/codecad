@@ -1,6 +1,9 @@
-use kurbo::{Affine, BezPath, Circle, Line, Point, Shape as KurboShape};
+//! The 2D vocabulary of a drawing: [`Shape`], [`Color`], fill edges,
+//! linetypes and [`EntityId`]. Exact geometry in f64.
+
+use kurbo::{Affine, BezPath, Circle, Line, Point, Shape as KurboShape, Vec2};
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use crate::tessellate::tessellate_spline;
 
@@ -53,12 +56,16 @@ pub struct LinetypeDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FillEdge {
     LineTo(Point),
+    /// Counter-clockwise from `start_angle` to `end_angle`.
     ArcTo {
         center: Point,
         radius: f64,
         start_angle: f64,
         end_angle: f64,
     },
+    /// From `start_param` up to `end_param`: counter-clockwise, or clockwise
+    /// when `minor_ratio` is negative (the minor axis then points the other
+    /// way). A ratio of -1 is a clockwise circular arc.
     EllipseArcTo {
         center: Point,
         major_axis: (f64, f64),
@@ -72,6 +79,193 @@ pub enum FillEdge {
         control_points: Vec<Point>,
     },
     PolylineTo(Vec<Point>),
+}
+
+impl FillEdge {
+    /// Where the edge ends; `None` for one without points.
+    pub fn end(&self) -> Option<Point> {
+        match self {
+            FillEdge::LineTo(p) => Some(*p),
+            FillEdge::ArcTo {
+                center,
+                radius,
+                end_angle,
+                ..
+            } => Some(on_circle(*center, *radius, *end_angle)),
+            FillEdge::EllipseArcTo {
+                center,
+                major_axis: (mx, my),
+                minor_ratio,
+                end_param,
+                ..
+            } => {
+                let (sin, cos) = end_param.sin_cos();
+                Some(Point::new(
+                    center.x + mx * cos - my * minor_ratio * sin,
+                    center.y + my * cos + mx * minor_ratio * sin,
+                ))
+            }
+            FillEdge::SplineTo { control_points, .. } => control_points.last().copied(),
+            FillEdge::PolylineTo(pts) => pts.last().copied(),
+        }
+    }
+}
+
+fn on_circle(center: Point, radius: f64, angle: f64) -> Point {
+    Point::new(
+        center.x + radius * angle.cos(),
+        center.y + radius * angle.sin(),
+    )
+}
+
+/// Whether `xform` mirrors, so that what ran counter-clockwise runs
+/// clockwise.
+fn reflects(xform: Affine) -> bool {
+    xform.determinant() < 0.0
+}
+
+/// A counter-clockwise arc under `xform`: its centre, its radius, and the
+/// angles its start and its end come to. A reflection makes it run
+/// clockwise between them.
+fn transformed_arc(
+    center: Point,
+    radius: f64,
+    start_angle: f64,
+    end_angle: f64,
+    xform: Affine,
+) -> (Point, f64, f64, f64) {
+    let c = xform * center;
+    let [a, b, ..] = xform.as_coeffs();
+    let angle = |at: f64| (xform * on_circle(center, radius, at) - c).atan2();
+    let start = angle(start_angle);
+    let end = if end_angle - start_angle > TAU - 1e-9 {
+        // A full circle: the angle of a point cannot tell its end from its
+        // start.
+        start + if reflects(xform) { -TAU } else { TAU }
+    } else {
+        angle(end_angle)
+    };
+    (c, radius * a.hypot(b), start, end)
+}
+
+/// A fill boundary under `xform`. A mirrored boundary is walked the other
+/// way round, so that its arcs still run counter-clockwise.
+fn transformed_ring(edges: &[FillEdge], xform: Affine) -> Vec<FillEdge> {
+    if !reflects(xform) {
+        return edges.iter().map(|e| transformed_edge(e, xform)).collect();
+    }
+    // The ring is closed: its first edge starts where its last one ends.
+    let mut start = edges.last().and_then(FillEdge::end).unwrap_or_default();
+    let mut ring: Vec<FillEdge> = edges
+        .iter()
+        .map(|e| {
+            let back = mirrored_back(e, start, xform);
+            start = e.end().unwrap_or(start);
+            back
+        })
+        .collect();
+    ring.reverse();
+    ring
+}
+
+fn transformed_edge(edge: &FillEdge, xform: Affine) -> FillEdge {
+    match edge {
+        FillEdge::LineTo(p) => FillEdge::LineTo(xform * *p),
+        FillEdge::ArcTo {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+        } => {
+            let (center, radius, start_angle, end_angle) =
+                transformed_arc(*center, *radius, *start_angle, *end_angle, xform);
+            FillEdge::ArcTo {
+                center,
+                radius,
+                start_angle,
+                end_angle,
+            }
+        }
+        FillEdge::EllipseArcTo {
+            center,
+            major_axis,
+            minor_ratio,
+            start_param,
+            end_param,
+        } => {
+            let c = xform * *center;
+            let major = xform * (*center + Vec2::from(*major_axis)) - c;
+            FillEdge::EllipseArcTo {
+                center: c,
+                major_axis: (major.x, major.y),
+                minor_ratio: *minor_ratio,
+                start_param: *start_param,
+                end_param: *end_param,
+            }
+        }
+        FillEdge::SplineTo {
+            degree,
+            knots,
+            control_points,
+        } => FillEdge::SplineTo {
+            degree: *degree,
+            knots: knots.clone(),
+            control_points: control_points.iter().map(|&p| xform * p).collect(),
+        },
+        FillEdge::PolylineTo(pts) => FillEdge::PolylineTo(pts.iter().map(|&p| xform * p).collect()),
+    }
+}
+
+/// `edge`, which starts at `start`, mirrored by `xform` and run backwards.
+fn mirrored_back(edge: &FillEdge, start: Point, xform: Affine) -> FillEdge {
+    match transformed_edge(edge, xform) {
+        FillEdge::LineTo(_) => FillEdge::LineTo(xform * start),
+        // Mirroring and running backwards each turn an arc's direction, so
+        // together they keep it; only the ends change places.
+        FillEdge::ArcTo {
+            center,
+            radius,
+            start_angle,
+            end_angle,
+        } => FillEdge::ArcTo {
+            center,
+            radius,
+            start_angle: end_angle,
+            end_angle: start_angle,
+        },
+        FillEdge::EllipseArcTo {
+            center,
+            major_axis,
+            minor_ratio,
+            start_param,
+            end_param,
+        } => FillEdge::EllipseArcTo {
+            center,
+            major_axis,
+            minor_ratio,
+            start_param: -end_param,
+            end_param: -start_param,
+        },
+        FillEdge::SplineTo {
+            degree,
+            knots,
+            mut control_points,
+        } => {
+            let ends = knots.first().unwrap_or(&0.0) + knots.last().unwrap_or(&0.0);
+            control_points.reverse();
+            FillEdge::SplineTo {
+                degree,
+                knots: knots.iter().rev().map(|k| ends - k).collect(),
+                control_points,
+            }
+        }
+        FillEdge::PolylineTo(mut pts) => {
+            pts.pop();
+            pts.reverse();
+            pts.push(xform * start);
+            FillEdge::PolylineTo(pts)
+        }
+    }
 }
 
 /// LwPolyline vertex: position + bulge (0 = straight, nonzero = arc).
@@ -169,33 +363,20 @@ impl Shape {
                 start_angle,
                 end_angle,
             } => {
-                let new_center = xform * *center;
-                let coeffs = xform.as_coeffs();
-                let sx = (coeffs[0] * coeffs[0] + coeffs[1] * coeffs[1]).sqrt();
-                // Recalculate angles from transformed arc endpoints
-                let start_pt = Point::new(
-                    center.x + radius * start_angle.cos(),
-                    center.y + radius * start_angle.sin(),
-                );
-                let end_pt = Point::new(
-                    center.x + radius * end_angle.cos(),
-                    center.y + radius * end_angle.sin(),
-                );
-                let new_start_pt = xform * start_pt;
-                let new_end_pt = xform * end_pt;
-                let mut new_start =
-                    (new_start_pt.y - new_center.y).atan2(new_start_pt.x - new_center.x);
-                let mut new_end = (new_end_pt.y - new_center.y).atan2(new_end_pt.x - new_center.x);
-                // Reflections (negative determinant) reverse winding
-                let det = coeffs[0] * coeffs[3] - coeffs[1] * coeffs[2];
-                if det < 0.0 {
-                    std::mem::swap(&mut new_start, &mut new_end);
-                }
+                let (center, radius, from, to) =
+                    transformed_arc(*center, *radius, *start_angle, *end_angle, xform);
+                // Mirrored, it runs clockwise from `from`; an Arc is stored
+                // counter-clockwise.
+                let (start_angle, end_angle) = if reflects(xform) {
+                    (to, from)
+                } else {
+                    (from, to)
+                };
                 Shape::Arc {
-                    center: new_center,
-                    radius: radius * sx,
-                    start_angle: new_start,
-                    end_angle: new_end,
+                    center,
+                    radius,
+                    start_angle,
+                    end_angle,
                 }
             }
             Shape::Polyline { points, closed } => {
@@ -210,88 +391,16 @@ impl Shape {
                     .iter()
                     .map(|v| LwVertex {
                         point: xform * v.point,
-                        bulge: v.bulge,
+                        // A reflection turns left bends into right bends.
+                        bulge: if reflects(xform) { -v.bulge } else { v.bulge },
                     })
                     .collect(),
                 closed: *closed,
             },
-            Shape::SolidFill { boundary, holes } => {
-                let coeffs = xform.as_coeffs();
-                let sx = (coeffs[0] * coeffs[0] + coeffs[1] * coeffs[1]).sqrt();
-                let det = coeffs[0] * coeffs[3] - coeffs[1] * coeffs[2];
-                let transform_edges = |edges: &[FillEdge]| -> Vec<FillEdge> {
-                    edges
-                        .iter()
-                        .map(|e| match e {
-                            FillEdge::LineTo(p) => FillEdge::LineTo(xform * *p),
-                            FillEdge::ArcTo {
-                                center,
-                                radius,
-                                start_angle,
-                                end_angle,
-                            } => {
-                                let new_center = xform * *center;
-                                let sp = Point::new(
-                                    center.x + radius * start_angle.cos(),
-                                    center.y + radius * start_angle.sin(),
-                                );
-                                let ep = Point::new(
-                                    center.x + radius * end_angle.cos(),
-                                    center.y + radius * end_angle.sin(),
-                                );
-                                let nsp = xform * sp;
-                                let nep = xform * ep;
-                                let mut ns = (nsp.y - new_center.y).atan2(nsp.x - new_center.x);
-                                let mut ne = (nep.y - new_center.y).atan2(nep.x - new_center.x);
-                                if det < 0.0 {
-                                    std::mem::swap(&mut ns, &mut ne);
-                                }
-                                FillEdge::ArcTo {
-                                    center: new_center,
-                                    radius: radius * sx,
-                                    start_angle: ns,
-                                    end_angle: ne,
-                                }
-                            }
-                            FillEdge::EllipseArcTo {
-                                center,
-                                major_axis,
-                                minor_ratio,
-                                start_param,
-                                end_param,
-                            } => {
-                                let nc = xform * *center;
-                                let ma_pt =
-                                    Point::new(center.x + major_axis.0, center.y + major_axis.1);
-                                let nma = xform * ma_pt;
-                                FillEdge::EllipseArcTo {
-                                    center: nc,
-                                    major_axis: (nma.x - nc.x, nma.y - nc.y),
-                                    minor_ratio: *minor_ratio,
-                                    start_param: *start_param,
-                                    end_param: *end_param,
-                                }
-                            }
-                            FillEdge::SplineTo {
-                                degree,
-                                knots,
-                                control_points,
-                            } => FillEdge::SplineTo {
-                                degree: *degree,
-                                knots: knots.clone(),
-                                control_points: control_points.iter().map(|&p| xform * p).collect(),
-                            },
-                            FillEdge::PolylineTo(pts) => {
-                                FillEdge::PolylineTo(pts.iter().map(|&p| xform * p).collect())
-                            }
-                        })
-                        .collect()
-                };
-                Shape::SolidFill {
-                    boundary: transform_edges(boundary),
-                    holes: holes.iter().map(|h| transform_edges(h)).collect(),
-                }
-            }
+            Shape::SolidFill { boundary, holes } => Shape::SolidFill {
+                boundary: transformed_ring(boundary, xform),
+                holes: holes.iter().map(|h| transformed_ring(h, xform)).collect(),
+            },
             Shape::CurvePath { path, closed } => {
                 let mut t = path.clone();
                 t.apply_affine(xform);
@@ -310,12 +419,19 @@ impl Shape {
                 let new_center = xform * *center;
                 let ma_pt = Point::new(center.x + major_axis.0, center.y + major_axis.1);
                 let new_ma_pt = xform * ma_pt;
+                // A reflection turns the minor axis round, so parameter t
+                // becomes -t and the arc runs from its old end.
+                let (start_param, end_param) = if reflects(xform) {
+                    (-end_param, -start_param)
+                } else {
+                    (*start_param, *end_param)
+                };
                 Shape::Ellipse {
                     center: new_center,
                     major_axis: (new_ma_pt.x - new_center.x, new_ma_pt.y - new_center.y),
                     minor_ratio: *minor_ratio,
-                    start_param: *start_param,
-                    end_param: *end_param,
+                    start_param,
+                    end_param,
                 }
             }
             Shape::Spline {
@@ -1019,7 +1135,6 @@ mod xform_rotation_tests {
 #[cfg(test)]
 mod bulge_tests {
     use super::*;
-    use kurbo::Shape as _;
 
     #[test]
     fn semicircle_bulge_has_chord_half_radius() {
@@ -1053,5 +1168,135 @@ mod bulge_tests {
         // Sagitta = r - distance(center, chord midpoint)
         let sag = r - (c - Point::new(5.0, 0.0)).hypot();
         assert!((bb.y0 + sag).abs() < 1e-3, "{bb:?} sag {sag}");
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+
+    fn near(a: Point, b: Point) -> bool {
+        (a - b).hypot() < 1e-6
+    }
+
+    /// Every point along `shape`'s path, sampled.
+    fn samples(shape: &Shape) -> Vec<Point> {
+        let mut pts = Vec::new();
+        kurbo::flatten(shape.to_bezpath().unwrap(), 1e-3, |el| {
+            if let kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) = el {
+                pts.push(p);
+            }
+        });
+        pts
+    }
+
+    fn xforms() -> [Affine; 5] {
+        [
+            Affine::translate((40.0, -7.0)),
+            Affine::rotate(2.3) * Affine::scale(1.5),
+            Affine::FLIP_X,
+            Affine::FLIP_Y,
+            Affine::translate((3.0, 9.0)) * Affine::rotate(0.7) * Affine::FLIP_X,
+        ]
+    }
+
+    /// The transformed shape covers what the transformed path covers.
+    fn assert_follows(shape: &Shape) {
+        let path = shape.to_bezpath().unwrap();
+        for xform in xforms() {
+            let expected = xform * path.clone();
+            let got = shape.transformed(xform).to_bezpath().unwrap();
+            let (e, g) = (expected.bounding_box(), got.bounding_box());
+            let close = |a: f64, b: f64| (a - b).abs() < 1e-2;
+            assert!(
+                close(e.x0, g.x0) && close(e.y0, g.y0) && close(e.x1, g.x1) && close(e.y1, g.y1),
+                "{xform:?}: expected {e:?}, got {g:?}"
+            );
+            assert!(
+                (expected.area().abs() - got.area().abs()).abs() < 1e-3 * expected.area().abs(),
+                "{xform:?}: area {} became {}",
+                expected.area(),
+                got.area()
+            );
+        }
+    }
+
+    #[test]
+    fn a_polyline_keeps_its_bends() {
+        assert_follows(&Shape::LwPolyline {
+            vertices: [
+                (0.0, 0.0, 0.0),
+                (10.0, 0.0, 0.6),
+                (10.0, 5.0, -0.3),
+                (0.0, 5.0, 0.0),
+            ]
+            .map(|(x, y, bulge)| LwVertex {
+                point: Point::new(x, y),
+                bulge,
+            })
+            .to_vec(),
+            closed: true,
+        });
+    }
+
+    #[test]
+    fn an_ellipse_arc_keeps_its_side() {
+        let arc = Shape::Ellipse {
+            center: Point::new(2.0, 1.0),
+            major_axis: (6.0, 2.0),
+            minor_ratio: 0.4,
+            start_param: 0.3,
+            end_param: 1.9,
+        };
+        assert_follows(&arc);
+        let pts = samples(&arc);
+        let mirrored = samples(&arc.transformed(Affine::FLIP_X));
+        assert!(near(Affine::FLIP_X * pts[0], *mirrored.last().unwrap()));
+    }
+
+    #[test]
+    fn a_fill_keeps_its_outline() {
+        // A line, a bulge, a polyline, an elliptic arc and a spline, closed.
+        let boundary = vec![
+            FillEdge::LineTo(Point::new(10.0, 0.0)),
+            FillEdge::ArcTo {
+                center: Point::new(10.0, 3.0),
+                radius: 3.0,
+                start_angle: -PI / 2.0,
+                end_angle: PI / 2.0,
+            },
+            FillEdge::PolylineTo(vec![Point::new(10.0, 8.0), Point::new(8.0, 9.0)]),
+            FillEdge::EllipseArcTo {
+                center: Point::new(6.0, 9.0),
+                major_axis: (2.0, 0.0),
+                minor_ratio: 0.5,
+                start_param: 0.0,
+                end_param: PI,
+            },
+            FillEdge::SplineTo {
+                degree: 3,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+                control_points: [(4.0, 9.0), (2.0, 12.0), (-3.0, 8.0), (1.0, 4.0), (0.0, 0.0)]
+                    .map(Point::from)
+                    .to_vec(),
+            },
+        ];
+        assert_follows(&Shape::SolidFill {
+            boundary,
+            holes: Vec::new(),
+        });
+    }
+
+    #[test]
+    fn a_full_circle_stays_full() {
+        assert_follows(&Shape::SolidFill {
+            boundary: vec![FillEdge::ArcTo {
+                center: Point::new(5.0, 5.0),
+                radius: 2.0,
+                start_angle: 0.0,
+                end_angle: TAU,
+            }],
+            holes: Vec::new(),
+        });
     }
 }

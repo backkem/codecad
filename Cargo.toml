@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/cadview-core",
+    "crates/cadview-elmt",
     "crates/cadview-render",
     "crates/cadview-render3d",
     "crates/cadview-web",
@@ -9,12 +10,41 @@ members = [
     "crates/cadview-solid",
     "crates/cadview-kernel-wasm",
     "crates/mtext",
+    "crates/solid-corpus",
     "crates/solid-harness",
 ]
 
 [workspace.package]
 license = "MIT"
 repository = "https://github.com/backkem/codecad"
+edition = "2021"
+
+# Versions and paths that more than one crate uses.
+[workspace.dependencies]
+cadview-core = { path = "crates/cadview-core" }
+cadview-elmt = { path = "crates/cadview-elmt" }
+cadview-solid = { path = "crates/cadview-solid" }
+cadview-render3d = { path = "crates/cadview-render3d" }
+mtext = { path = "crates/mtext" }
+solid-corpus = { path = "crates/solid-corpus" }
+cadview-render = { path = "crates/cadview-render", default-features = false }
+kurbo = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+log = "0.4"
+pollster = "1"
+png = "0.18.1"
+wgpu = "30.0.2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_lifetimes = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
 
 # The kernel (arris) runs its own checker on every operation in debug
 # builds (kept: debug assertions stay on) and is very slow unoptimised.

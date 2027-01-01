@@ -1,0 +1,18 @@
+[package]
+name = "solid-corpus"
+version = "0.1.0"
+edition.workspace = true
+description = "Reference solid parts with closed-form volumes and boxes, for testing CodeCAD's solid kernels"
+license.workspace = true
+repository.workspace = true
+# Test data. No shipped crate may depend on it (cadview-solid does for its
+# tests only), and cadview-core not even for its tests: that would link two
+# copies of core.
+publish = false
+
+[dependencies]
+cadview-core.workspace = true
+kurbo.workspace = true
+
+[lints]
+workspace = true

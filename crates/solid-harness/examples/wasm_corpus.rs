@@ -24,8 +24,8 @@
 
 use std::cell::RefCell;
 
-use cadview_core::solid::corpus::{curved, prismatic, CorpusEntry, CorpusPart};
 use cadview_core::solid::SolidKernel;
+use solid_corpus::{curved, prismatic, CorpusEntry, CorpusPart};
 use solid_harness::kernels::arris::{ArrisBrep, ArrisKernel};
 
 fn parts() -> Vec<(CorpusPart, CorpusEntry)> {

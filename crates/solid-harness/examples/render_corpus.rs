@@ -14,9 +14,9 @@
 use cadview_core::scene3d::{
     palette_color, Camera3d, ClipPlane, Ground, Material, NamedView, Projection, Scene3d,
 };
-use cadview_core::solid::corpus::{curved, prismatic};
 use cadview_core::solid::{Placement, Point3, SolidKernel, Vec3};
 use cadview_render3d::{contact_sheet, render_rgba, RenderOptions3d, RenderedRgba3d};
+use solid_corpus::{curved, prismatic};
 use solid_harness::kernels::ArrisKernel;
 use std::path::PathBuf;
 use std::time::Instant;

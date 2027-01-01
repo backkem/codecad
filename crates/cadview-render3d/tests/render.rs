@@ -1050,14 +1050,16 @@ fn two_pixels(left: [u8; 4], right: [u8; 4]) -> Arc<Image> {
 fn textures_colour_parts_and_cut_holes_in_the_working_render() {
     let test = "textures_colour_parts_and_cut_holes_in_the_working_render";
     let (red, green) = ([220u8, 40, 40], [40u8, 200, 60]);
-    let mut s = Scene3d::default();
-    s.textures = vec![
-        two_pixels(
-            [red[0], red[1], red[2], 255],
-            [green[0], green[1], green[2], 255],
-        ),
-        two_pixels([red[0], red[1], red[2], 255], [0, 0, 0, 0]),
-    ];
+    let mut s = Scene3d {
+        textures: vec![
+            two_pixels(
+                [red[0], red[1], red[2], 255],
+                [green[0], green[1], green[2], 255],
+            ),
+            two_pixels([red[0], red[1], red[2], 255], [0, 0, 0, 0]),
+        ],
+        ..Scene3d::default()
+    };
     let boxed = Material {
         texture: Some(Texturing {
             map: Some(0),
@@ -1148,7 +1150,13 @@ fn camera_facing_cards_turn_toward_the_view() {
             let Some(img) = render(test, &s, &opts) else {
                 return;
             };
-            let lit = img.rgba.chunks_exact(4).filter(|p| p[0] > 200).count();
+            let lit = img
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] > 200)
+                .count();
             cover.push(lit);
         }
     }

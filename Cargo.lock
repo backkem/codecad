@@ -993,12 +993,22 @@ dependencies = [
  "mtext",
  "png",
  "printpdf",
- "quick-xml 0.40.1",
  "serde",
  "serde_json",
  "skrifa 0.26.6",
  "yrs",
  "zune-jpeg",
+]
+
+[[package]]
+name = "cadview-elmt"
+version = "0.1.0"
+dependencies = [
+ "cadview-core",
+ "kurbo",
+ "quick-xml 0.40.1",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1032,7 +1042,6 @@ version = "0.1.0"
 dependencies = [
  "cadview-core",
  "cadview-render",
- "log",
  "pollster",
  "wgpu",
 ]
@@ -1044,6 +1053,7 @@ dependencies = [
  "anyhow",
  "axum",
  "cadview-core",
+ "cadview-elmt",
  "cadview-render",
  "cadview-render3d",
  "cadview-solid",
@@ -1067,6 +1077,7 @@ dependencies = [
  "cadview-core",
  "kurbo",
  "serde_json",
+ "solid-corpus",
 ]
 
 [[package]]
@@ -1223,7 +1234,7 @@ dependencies = [
 [[package]]
 name = "codelib"
 version = "0.1.0"
-source = "git+https://github.com/backkem/codelib#dfea39dbf214877fa685f6031b82597a7138edd2"
+source = "git+https://github.com/backkem/codelib?rev=dfea39dbf214877fa685f6031b82597a7138edd2#dfea39dbf214877fa685f6031b82597a7138edd2"
 dependencies = [
  "bytes",
  "codelib-guest",
@@ -1243,12 +1254,12 @@ dependencies = [
 [[package]]
 name = "codelib-guest"
 version = "0.1.0"
-source = "git+https://github.com/backkem/codelib#dfea39dbf214877fa685f6031b82597a7138edd2"
+source = "git+https://github.com/backkem/codelib?rev=dfea39dbf214877fa685f6031b82597a7138edd2#dfea39dbf214877fa685f6031b82597a7138edd2"
 
 [[package]]
 name = "codelib-http"
 version = "0.1.0"
-source = "git+https://github.com/backkem/codelib#dfea39dbf214877fa685f6031b82597a7138edd2"
+source = "git+https://github.com/backkem/codelib?rev=dfea39dbf214877fa685f6031b82597a7138edd2#dfea39dbf214877fa685f6031b82597a7138edd2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1270,7 +1281,7 @@ dependencies = [
 [[package]]
 name = "codelib-rpc"
 version = "0.1.0"
-source = "git+https://github.com/backkem/codelib#dfea39dbf214877fa685f6031b82597a7138edd2"
+source = "git+https://github.com/backkem/codelib?rev=dfea39dbf214877fa685f6031b82597a7138edd2#dfea39dbf214877fa685f6031b82597a7138edd2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1279,7 +1290,7 @@ dependencies = [
 [[package]]
 name = "codelib-sandbox"
 version = "0.1.0"
-source = "git+https://github.com/backkem/codelib#dfea39dbf214877fa685f6031b82597a7138edd2"
+source = "git+https://github.com/backkem/codelib?rev=dfea39dbf214877fa685f6031b82597a7138edd2#dfea39dbf214877fa685f6031b82597a7138edd2"
 dependencies = [
  "bytes",
  "codelib-http",
@@ -4907,7 +4918,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2474bd2e5029e7ccb6abb2ba48cf2383a333851dedf495901544281590c7da7f"
 dependencies = [
  "memchr",
- "serde",
 ]
 
 [[package]]
@@ -5975,6 +5985,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "solid-corpus"
+version = "0.1.0"
+dependencies = [
+ "cadview-core",
+ "kurbo",
+]
+
+[[package]]
 name = "solid-harness"
 version = "0.1.0"
 dependencies = [
@@ -5983,6 +6001,7 @@ dependencies = [
  "cadview-render3d",
  "cadview-solid",
  "kurbo",
+ "solid-corpus",
  "wasmtime",
 ]
 

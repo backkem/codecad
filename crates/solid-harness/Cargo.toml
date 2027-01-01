@@ -1,7 +1,7 @@
 [package]
 name = "solid-harness"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
 description = "Kernel-independent test harness for CodeCAD's solid kernels: certified reference semantics, evidence layers, broken adapters and scoreboards"
 license.workspace = true
 repository.workspace = true
@@ -10,10 +10,12 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-cadview-core = { path = "../cadview-core" }
+cadview-core.workspace = true
 # The shipped kernel adapter (arris, pinned there), under test here.
-cadview-solid = { path = "../cadview-solid" }
-kurbo = "0.13"
+cadview-solid.workspace = true
+# The reference parts.
+solid-corpus.workspace = true
+kurbo.workspace = true
 # The second kernel, a test-only second opinion, pinned exactly. Only
 # src/kernels/cad_kernel.rs names it.
 cad-kernel = "=0.15.0"
@@ -40,4 +42,7 @@ name = "wasm_timings"
 required-features = ["wasm-runner"]
 
 [dev-dependencies]
-cadview-render3d = { path = "../cadview-render3d" }
+cadview-render3d.workspace = true
+
+[lints]
+workspace = true

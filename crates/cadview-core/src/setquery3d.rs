@@ -24,6 +24,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::attrs::{self, Attrs};
+use crate::dispatch::Method;
 use crate::dispatch_3d::{num, p3_json, parse, part_id_of, refusal, select_parts_value};
 use crate::document::Document;
 use crate::solid::eval::{Solid, Solids};
@@ -41,16 +42,37 @@ const DEFAULT_LIMIT: usize = 100_000;
 /// unless `tolerance` says otherwise.
 pub const DEFAULT_OVERLAP_TOL: f64 = 1e-6;
 
-/// The set-query methods for parts. `None` for any other method.
-pub fn dispatch(doc: &mut Document, method: &str, args: &str) -> Option<R> {
-    let r = match method {
-        "overlapping3d" => overlapping3d(doc, args),
-        "pairsWithin3d" => pairs_within3d(doc, args),
-        "inside3d" => inside3d(doc, args),
-        "distance3d" => distance3d(doc, args),
-        _ => return None,
-    };
-    Some(r.map_err(|e| format!("{method}: {e}")))
+/// The set-query methods for parts, as `dispatch::Method` rows.
+pub(crate) const METHODS: &[Method] = &[
+    Method {
+        name: "overlapping3d",
+        args: "{a, b?, tolerance?, touching?, differ?, attrs?, limit?}",
+        desc: "All pairs of parts that share volume, with the shared volume",
+        run: |doc, args| named("overlapping3d", overlapping3d(doc, args)),
+    },
+    Method {
+        name: "pairsWithin3d",
+        args: "{a, b?, distance, differ?, attrs?, limit?}",
+        desc: "All pairs of parts closer than distance, with closest points",
+        run: |doc, args| named("pairsWithin3d", pairs_within3d(doc, args)),
+    },
+    Method {
+        name: "inside3d",
+        args: "{a, region, strict?, attrs?}",
+        desc: "Parts inside a box, or inside the solid of each part of a selection",
+        run: |doc, args| named("inside3d", inside3d(doc, args)),
+    },
+    Method {
+        name: "distance3d",
+        args: "{a, b}",
+        desc: "Distance and closest points of two parts",
+        run: |doc, args| named("distance3d", distance3d(doc, args)),
+    },
+];
+
+/// An error says which method refused.
+fn named(method: &str, r: R) -> R {
+    r.map_err(|e| format!("{method}: {e}"))
 }
 
 /// One part of a query: its solid, placement and world box.
@@ -112,7 +134,10 @@ fn pair_opts(o: &Value) -> Result<PairOpts, String> {
     };
     let limit = match o.get("limit") {
         None | Some(Value::Null) => DEFAULT_LIMIT,
-        Some(v) => v.as_u64().ok_or("limit is a whole number")? as usize,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("limit is a whole number")?,
     };
     Ok(PairOpts {
         differ,

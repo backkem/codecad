@@ -1,3 +1,6 @@
+//! Curves to points and fills to triangles. For renderers and measuring
+//! only: the document keeps exact geometry, and callers pass a tolerance.
+
 use crate::geo;
 use crate::types::{FillEdge, LwVertex};
 use kurbo::{Affine, BezPath, Point};

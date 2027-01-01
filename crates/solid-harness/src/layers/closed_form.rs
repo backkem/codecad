@@ -3,13 +3,13 @@
 //! solid), as the 3D0a gate had it.
 //!
 //! Tolerances: volume `1e-9` relative and box `1e-9` mm, the corpus gate's
-//! ([`cadview_core::solid::corpus::prismatic::VOLUME_REL_TOL`]). A kernel
+//! ([`solid_corpus::prismatic::VOLUME_REL_TOL`]). A kernel
 //! that integrates on exact surfaces is off by rounding only (arris: about
 //! 1e-16 relative), so 1e-9 leaves seven orders of magnitude of slack for
 //! rounding while still catching a hole 0.01 mm too wide in any corpus
 //! part (that changes the volume by more than 1e-7 relative).
 
-pub use cadview_core::solid::corpus::prismatic::{BBOX_TOL, VOLUME_REL_TOL};
+pub use solid_corpus::prismatic::{BBOX_TOL, VOLUME_REL_TOL};
 
 use crate::outcome::Verdict;
 use crate::run::{Fail, PartRun};

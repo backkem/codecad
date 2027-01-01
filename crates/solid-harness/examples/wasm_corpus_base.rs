@@ -8,7 +8,7 @@
 //! `corpus_evaluate` returns the closed-form volume, `corpus_valid` 1 and
 //! `corpus_tessellate` 0.
 
-use cadview_core::solid::corpus::{curved, prismatic, CorpusPart};
+use solid_corpus::{curved, prismatic, CorpusPart};
 
 fn parts() -> Vec<CorpusPart> {
     prismatic::entries()

@@ -6,12 +6,12 @@
 //! - [`kernel`]: the `SolidKernel` trait, errors and results.
 //! - [`select`]: kernel-neutral edge-selector resolution.
 //! - [`mesh`]: kernel-neutral checks on a `TriMesh` (closed, Euler counts).
-//! - [`corpus`]: reference parts with closed-form volumes and boxes.
 //!
 //! No kernel is linked here. The arris adapter lives in the `cadview-solid`
-//! crate; the reference semantics and the evidence layers live in the
-//! `solid-harness` crate (docs/3d-test-harness.md), a test tool that no
-//! shipped crate depends on.
+//! crate; the reference parts with closed-form volumes and boxes live in the
+//! `solid-corpus` crate (test data); the reference semantics and the evidence
+//! layers live in the `solid-harness` crate (docs/3d-test-harness.md), a test
+//! tool. No shipped crate depends on the last two.
 //!
 //! - [`part`]: placed parts (`Part`), ids, placement maths (rung 3D1a).
 //! - [`eval`]: the evaluator a shell supplies, and the content-keyed
@@ -30,7 +30,6 @@
 //! in `sync.rs`.
 
 pub mod baked;
-pub mod corpus;
 pub mod curves;
 pub mod eval;
 pub mod hlr;

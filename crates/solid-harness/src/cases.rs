@@ -10,13 +10,13 @@
 
 use std::f64::consts::{PI, TAU};
 
-use cadview_core::solid::corpus::{curved, prismatic};
 use cadview_core::solid::{
     Aabb3, CapSide, DefId, Depth, EdgeSel, FeatId, Feature, Op, PartDef, Path3, Placement, Plane3,
     Point3, Profile2d, Seg2, Seg3, ToolRef, ToolResolver, Vec3,
 };
 use cadview_core::types::{LwVertex, Shape as Shape2d};
 use kurbo::{Line, Point};
+use solid_corpus::{curved, prismatic};
 
 /// One solid to build.
 #[derive(Debug, Clone)]

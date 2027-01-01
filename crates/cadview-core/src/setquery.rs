@@ -20,7 +20,7 @@
 
 use crate::attrs::{self, Attrs};
 use crate::construct::{curve_intersections, norm_angle, shape_curves, Curve};
-use crate::dispatch::parse_args;
+use crate::dispatch::{parse_args, Method};
 use crate::document::Document;
 use crate::select::{self, Item, Selector};
 use crate::types::*;
@@ -1462,16 +1462,43 @@ fn in_bounds(doc: &Document, args: &str) -> R {
     Ok(Value::Array(out).to_string())
 }
 
-/// Set-query methods of `cad_call`; None for any other method.
-pub fn dispatch(doc: &mut Document, method: &str, args: &str) -> Option<R> {
-    let r = match method {
-        "pairsWithin" => pairs_within(doc, args),
-        "overlapping" => overlapping(doc, args),
-        "inside" => inside(doc, args),
-        "nearest" => nearest(doc, args),
-        "near" => near(doc, args),
-        "inBounds" => in_bounds(doc, args),
-        _ => return None,
-    };
-    Some(r)
-}
+/// Set-query methods, as `dispatch::Method` rows.
+pub(crate) const METHODS: &[Method] = &[
+    Method {
+        name: "pairsWithin",
+        args: "{a, b?, distance, differ?, attrs?, limit?}",
+        desc: "All pairs closer than distance (b absent: within a), exact, with closest points",
+        run: |doc, args| pairs_within(doc, args),
+    },
+    Method {
+        name: "overlapping",
+        args: "{a, b?, areas?, differ?, attrs?, limit?}",
+        desc:
+            "All pairs whose outlines meet (areas: or one lies inside the other), with the points",
+        run: |doc, args| overlapping(doc, args),
+    },
+    Method {
+        name: "inside",
+        args: "{a, region, strict?, differ?, attrs?}",
+        desc: "Entities of a inside a rectangle, a ring, or each closed entity of a selection",
+        run: |doc, args| inside(doc, args),
+    },
+    Method {
+        name: "nearest",
+        args: "{a, b?, k?, within?, differ?, attrs?}",
+        desc: "The k nearest entities of b for each entity of a",
+        run: |doc, args| nearest(doc, args),
+    },
+    Method {
+        name: "near",
+        args: "{point, radius, select?}",
+        desc: "Entities within radius of a point, nearest first, with distance",
+        run: |doc, args| near(doc, args),
+    },
+    Method {
+        name: "inBounds",
+        args: "{rect, mode?: intersect|contain, select?}",
+        desc: "Entities whose bounding box overlaps or lies in a rectangle",
+        run: |doc, args| in_bounds(doc, args),
+    },
+];

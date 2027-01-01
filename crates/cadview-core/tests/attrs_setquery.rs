@@ -1,6 +1,10 @@
 //! Attributes and set-level queries through `cad_call` (rung A8).
 
 use cadview_core::construct::Curve;
+use cadview_core::document::{
+    block_from_bytes, block_to_bytes, entity_from_bytes, entity_to_bytes, layer_to_bytes,
+};
+use cadview_core::dwg::{decode_attrs_eed, encode_attrs_eed};
 use cadview_core::setquery::curve_distance;
 use cadview_core::sync::SyncDoc;
 use cadview_core::*;

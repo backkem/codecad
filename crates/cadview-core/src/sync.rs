@@ -11,10 +11,16 @@
 //! (one `PartDef` blob per `d_<n>`) and `parts` (one `Part` blob per
 //! `p_<n>`). The feature tree is the only synced geometry; evaluated solids
 //! and meshes are derived on each peer and never synced.
+//!
+//! Two things keep peers apart. Yrs tells their edits apart by client id,
+//! which must be unique per peer and per lifetime: use
+//! [`SyncDoc::with_random_id`]. The ids of new entities and parts carry a
+//! tag per peer, so two peers that add something at the same time do not
+//! write the same map key (see [`crate::ids`]).
 
 use crate::solid::part::part_to_bytes;
 use crate::solid::part::{def_from_bytes, def_key, def_to_bytes, part_from_bytes, part_key};
-use crate::{Document, EntityId};
+use crate::{ids, Document, EntityId};
 use std::collections::HashMap;
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
@@ -42,13 +48,13 @@ pub struct SyncDoc {
 }
 
 /// What a diff compares: content hashes per key (entities, blocks, part
-/// definitions, parts) and names (layers, linetypes).
+/// definitions, parts, layers, linetypes).
 #[derive(PartialEq)]
 struct State {
     entities: HashMap<u64, u64>,
-    layers: std::collections::HashSet<String>,
+    layers: HashMap<String, u64>,
     blocks: HashMap<String, u64>,
-    linetypes: std::collections::HashSet<String>,
+    linetypes: HashMap<String, u64>,
     defs: HashMap<u64, u64>,
     parts: HashMap<u64, u64>,
 }
@@ -60,6 +66,29 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
+/// Whether an update says nothing: no edits and no deletions.
+pub fn is_empty_update(update: &[u8]) -> bool {
+    update.is_empty() || update == [0, 0]
+}
+
+/// Whether a document holds more than a new one does (the standard
+/// linetypes, which every document starts with).
+fn has_content(doc: &Document) -> bool {
+    let standard = crate::document::standard_linetypes();
+    let own_linetypes = doc.linetypes.len() != standard.len()
+        || doc.linetypes.iter().any(|(name, lt)| {
+            standard
+                .get(name)
+                .is_none_or(|s| crate::linetype_to_bytes(s) != crate::linetype_to_bytes(lt))
+        });
+    !doc.entities.is_empty()
+        || !doc.layers.is_empty()
+        || !doc.blocks.is_empty()
+        || !doc.part_defs.is_empty()
+        || !doc.parts.is_empty()
+        || own_linetypes
+}
+
 impl State {
     fn of(doc: &Document) -> Self {
         State {
@@ -68,13 +97,21 @@ impl State {
                 .iter()
                 .map(|e| (e.id.0, hash_bytes(&crate::entity_to_bytes(e))))
                 .collect(),
-            layers: doc.layers.iter().map(|l| l.name.clone()).collect(),
+            layers: doc
+                .layers
+                .iter()
+                .map(|l| (l.name.clone(), hash_bytes(&crate::layer_to_bytes(l))))
+                .collect(),
             blocks: doc
                 .blocks
                 .iter()
                 .map(|(name, b)| (name.clone(), hash_bytes(&crate::block_to_bytes(b))))
                 .collect(),
-            linetypes: doc.linetypes.keys().cloned().collect(),
+            linetypes: doc
+                .linetypes
+                .iter()
+                .map(|(name, lt)| (name.clone(), hash_bytes(&crate::linetype_to_bytes(lt))))
+                .collect(),
             defs: doc
                 .part_defs
                 .values()
@@ -90,8 +127,27 @@ impl State {
 }
 
 impl SyncDoc {
+    /// A sync document with a fixed Yrs client id. Yrs numbers each peer's
+    /// edits under its client id, so two peers with the same id (also one
+    /// peer before and after a restart) silently never converge. Tests want
+    /// fixed ids; anything that talks to other peers wants
+    /// [`SyncDoc::with_random_id`].
     pub fn new(client_id: u64) -> Self {
-        let doc = Doc::with_client_id(client_id);
+        Self::over(Doc::with_client_id(client_id))
+    }
+
+    /// A sync document with a random 53-bit Yrs client id, unique per peer
+    /// and per lifetime.
+    pub fn with_random_id() -> Self {
+        Self::over(Doc::new())
+    }
+
+    /// The Yrs client id.
+    pub fn client_id(&self) -> u64 {
+        self.doc.client_id().get()
+    }
+
+    fn over(doc: Doc) -> Self {
         let entities = doc.get_or_insert_map("entities");
         let layers = doc.get_or_insert_map("layers");
         let blocks = doc.get_or_insert_map("blocks");
@@ -114,11 +170,11 @@ impl SyncDoc {
 
     // ── Bulk operations ────────────────────────────────────────────────
 
-    /// Populate the Yrs Doc from a Document (e.g. after loading a DWG).
-    /// No-op on empty documents (avoids generating degenerate Yrs updates
-    /// from clearing already-empty maps).
+    /// Replace what the Yrs Doc holds by a Document (e.g. after loading a
+    /// DWG). Nothing happens when both are empty: clearing maps that are
+    /// already empty would make a degenerate Yrs update.
     pub fn populate_from_document(&self, doc: &Document) {
-        if doc.entities.is_empty() && doc.layers.is_empty() && doc.parts.is_empty() {
+        if !has_content(doc) && self.is_empty() {
             return;
         }
 
@@ -163,7 +219,22 @@ impl SyncDoc {
         }
 
         self.meta
-            .insert(&mut txn, "next_id", (doc.max_used_id() + 1) as f64);
+            .insert(&mut txn, "next_id", (doc.max_used_counter() + 1) as f64);
+    }
+
+    /// Whether no map holds anything.
+    fn is_empty(&self) -> bool {
+        let txn = self.doc.transact();
+        [
+            &self.entities,
+            &self.layers,
+            &self.blocks,
+            &self.linetypes,
+            &self.partdefs,
+            &self.parts,
+        ]
+        .iter()
+        .all(|m| m.len(&txn) == 0)
     }
 
     /// Rebuild a Document from the current Yrs state.
@@ -222,14 +293,14 @@ impl SyncDoc {
         if let Some(Out::Any(Any::Number(n))) = self.meta.get(&txn, "next_id") {
             doc.set_next_id(n as u64);
         }
-        // Never hand out an id that is already in use.
-        if doc.next_id() <= doc.max_used_id() {
-            doc.set_next_id(doc.max_used_id() + 1);
+        // The stored value is the last writer's, who may not have seen every
+        // id: number on from the largest counter in use.
+        let used = doc.max_used_counter();
+        if ids::counter(doc.next_id()) <= used {
+            doc.set_next_id(used + 1);
         }
 
-        // Preserve draw order
-        doc.entities.sort_by_key(|e| e.id.0);
-        doc.parts.sort_by_key(|p| p.id.0);
+        doc.sort_in_draw_order();
         doc
     }
 
@@ -245,14 +316,22 @@ impl SyncDoc {
         method: &str,
         args: &str,
     ) -> Result<(String, Vec<u8>), String> {
-        // Inside a batch: run cad_call, skip diff (end_batch diffs once)
+        self.mutate(local_doc, |doc| crate::cad_call(doc, method, args))
+    }
+
+    /// The same for any change a shell makes to the Document.
+    pub fn mutate<R>(
+        &self,
+        local_doc: &mut Document,
+        change: impl FnOnce(&mut Document) -> Result<R, String>,
+    ) -> Result<(R, Vec<u8>), String> {
+        // Inside a batch: skip the diff (end_batch diffs once)
         if self.batch_state.borrow().is_some() {
-            let result = crate::cad_call(local_doc, method, args)?;
-            return Ok((result, Vec::new()));
+            return Ok((change(local_doc)?, Vec::new()));
         }
 
         let before = State::of(local_doc);
-        let result = crate::cad_call(local_doc, method, args)?;
+        let result = change(local_doc)?;
         let after = State::of(local_doc);
 
         let update = if before != after {
@@ -313,23 +392,32 @@ impl SyncDoc {
             }
         }
 
-        // Update next_id: past every id in use (entities, parts, definitions)
-        let max_id = doc.max_used_id();
-        if max_id > 0 {
-            self.meta.insert(&mut txn, "next_id", (max_id + 1) as f64);
+        // Update next_id, a counter (see `ids`): past every one in use
+        // (entities, parts, definitions)
+        let max_used = doc.max_used_counter();
+        if max_used > 0 {
+            self.meta.insert(&mut txn, "next_id", (max_used + 1) as f64);
         }
 
         // Removed layers
-        for name in &before.layers {
-            if !after.layers.contains(name) {
+        for name in before.layers.keys() {
+            if !after.layers.contains_key(name) {
                 self.layers.remove(&mut txn, name.as_str());
             }
         }
 
-        // Added or changed layers
+        // Added or changed layers. Only those: writing an unchanged layer
+        // would undo another peer's concurrent change to it. One the Yrs
+        // doc does not hold yet (made by a call that then failed, which is
+        // not diffed) goes along.
         for layer in &doc.layers {
-            let bytes = crate::layer_to_bytes(layer);
-            self.layers.insert(&mut txn, layer.name.as_str(), bytes);
+            let name = layer.name.as_str();
+            if before.layers.get(name) != after.layers.get(name)
+                || self.layers.get(&txn, name).is_none()
+            {
+                self.layers
+                    .insert(&mut txn, name, crate::layer_to_bytes(layer));
+            }
         }
 
         // Removed blocks
@@ -351,15 +439,15 @@ impl SyncDoc {
         }
 
         // Removed linetypes
-        for name in &before.linetypes {
-            if !after.linetypes.contains(name) {
+        for name in before.linetypes.keys() {
+            if !after.linetypes.contains_key(name) {
                 self.linetypes.remove(&mut txn, name.as_str());
             }
         }
 
         // Added or changed linetypes
-        for name in &after.linetypes {
-            if !before.linetypes.contains(name) {
+        for (name, hash) in &after.linetypes {
+            if before.linetypes.get(name) != Some(hash) {
                 if let Some(lt) = doc.linetypes.get(name) {
                     let bytes = crate::linetype_to_bytes(lt);
                     self.linetypes.insert(&mut txn, name.as_str(), bytes);
@@ -431,7 +519,7 @@ impl SyncDoc {
     /// Apply an incoming Yrs update from a peer.
     /// Trivial updates (empty or [0,0]) are no-ops.
     pub fn apply_update(&self, update: &[u8]) -> anyhow::Result<()> {
-        if update.is_empty() || update == [0, 0] {
+        if is_empty_update(update) {
             return Ok(());
         }
         let mut txn = self.doc.transact_mut();
@@ -496,14 +584,14 @@ mod tests {
         let rebuilt = sync.to_document();
 
         assert_eq!(rebuilt.entities.len(), 3);
-        assert!(rebuilt.layers.len() >= 1);
+        assert!(!rebuilt.layers.is_empty());
 
         for orig in &doc.entities {
             let rebuilt = rebuilt
                 .entities
                 .iter()
                 .find(|e| e.id == orig.id)
-                .expect(&format!("entity {} missing after roundtrip", orig.id.0));
+                .unwrap_or_else(|| panic!("entity {} missing after roundtrip", orig.id.0));
             assert_eq!(
                 crate::entity_to_bytes(orig),
                 crate::entity_to_bytes(rebuilt),
@@ -605,7 +693,7 @@ mod tests {
         println!(
             "Diff against raw [0]: {} bytes = {:?}",
             diff_against_raw.len(),
-            &diff_against_raw
+            diff_against_raw
         );
         assert!(
             diff_against_raw.len() <= 2,
@@ -613,7 +701,7 @@ mod tests {
             diff_against_raw.len()
         );
 
-        println!("Server diff: {} bytes = {:?}", update.len(), &update);
+        println!("Server diff: {} bytes = {:?}", update.len(), update);
         client.apply_update(&update).unwrap();
 
         // Step 3: server sends its SV
@@ -662,7 +750,7 @@ mod tests {
         for ent in &doc.entities {
             let bytes = crate::entity_to_bytes(ent);
             let rebuilt = crate::entity_from_bytes(&bytes)
-                .expect(&format!("failed to roundtrip entity {}", ent.id.0));
+                .unwrap_or_else(|| panic!("failed to roundtrip entity {}", ent.id.0));
             assert_eq!(rebuilt.id, ent.id);
             assert_eq!(rebuilt.layer, ent.layer);
             assert_eq!(rebuilt.color, ent.color);

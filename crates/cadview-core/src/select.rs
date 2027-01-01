@@ -209,63 +209,29 @@ pub fn shape_type(shape: &Shape) -> &'static str {
     }
 }
 
-/// The attributes a child of an insert carries: the definition's, then the
-/// shape's own, then the insert's (a later one wins on equal keys).
-pub fn child_attrs(def: &crate::document::BlockDef, i: usize, insert: &DrawEntity) -> Attrs {
-    attrs::layered(&[&def.attrs, def.shape_attrs(i), &insert.attrs])
-}
-
 /// The children of a block insert as world-space entities, the way
 /// `entities({expand: true})` and `children()` report them: each keeps the
-/// insert's id and takes its index in the definition.
+/// insert's id and takes its index among the placed shapes (the index in the
+/// definition, unless an insert nested in it adds several).
 pub fn insert_children(doc: &Document, ent: &DrawEntity) -> Vec<(usize, DrawEntity)> {
-    let Shape::BlockInsert {
-        block_name,
-        position,
-        rotation,
-        x_scale,
-        y_scale,
-    } = &ent.shape
-    else {
-        return Vec::new();
-    };
-    let Some(def) = doc.blocks.get(block_name) else {
-        return Vec::new();
-    };
-    let xform = kurbo::Affine::translate((position.x, position.y))
-        * kurbo::Affine::rotate(*rotation)
-        * kurbo::Affine::scale_non_uniform(*x_scale, *y_scale)
-        * kurbo::Affine::translate((-def.insert_point.x, -def.insert_point.y));
-    def.shapes
-        .iter()
-        .enumerate()
-        .map(|(i, (shape, shape_layer, shape_color))| {
-            let layer = if shape_layer.is_empty() {
-                &ent.layer
+    placed_block_shapes(doc, ent)
+        .into_iter()
+        .map(|placed| DrawEntity {
+            id: ent.id,
+            // ByLayer all the way up: the insert's layer colour.
+            color: Some(if placed.by_layer {
+                doc.layer_color(&ent.layer)
             } else {
-                shape_layer
-            };
-            let color = if shape_color.is_none() || *shape_color == Some(Color::WHITE) {
-                // Inherit from the insert; if that is ByLayer too, the
-                // insert's layer colour.
-                ent.color.or_else(|| Some(doc.layer_color(&ent.layer)))
-            } else {
-                *shape_color
-            };
-            (
-                i,
-                DrawEntity {
-                    id: ent.id,
-                    layer: layer.to_string(),
-                    color,
-                    linetype: None,
-                    lineweight: None,
-                    transparency: 0,
-                    shape: shape.transformed(xform),
-                    attrs: child_attrs(def, i, ent),
-                },
-            )
+                placed.color
+            }),
+            layer: placed.layer,
+            linetype: None,
+            lineweight: None,
+            transparency: 0,
+            shape: placed.shape,
+            attrs: placed.attrs,
         })
+        .enumerate()
         .collect()
 }
 
@@ -274,7 +240,8 @@ pub fn insert_children(doc: &Document, ent: &DrawEntity) -> Vec<(usize, DrawEnti
 #[derive(Debug, Clone)]
 pub struct Item {
     pub id: EntityId,
-    /// Index of the child in its block definition, for an expanded child.
+    /// Index of the child among its insert's placed shapes, for an expanded
+    /// child.
     pub child: Option<usize>,
     pub layer: String,
     pub attrs: Attrs,
@@ -316,27 +283,20 @@ pub fn collect(doc: &Document, sel: &Selector) -> Vec<Item> {
     for ent in &doc.entities {
         let is_insert = matches!(ent.shape, Shape::BlockInsert { .. });
         if is_insert && sel.expand {
-            let Shape::BlockInsert { block_name, .. } = &ent.shape else {
-                unreachable!()
-            };
-            let Some(def) = doc.blocks.get(block_name) else {
-                continue;
-            };
             for (i, placed) in placed_block_shapes(doc, ent).into_iter().enumerate() {
-                let child_attrs = child_attrs(def, i, ent);
                 let shape = placed.shape;
                 if sel.matches(
                     ent.id,
                     &placed.layer,
                     shape_type(&shape),
-                    &child_attrs,
+                    &placed.attrs,
                     || shape.bbox(),
                 ) {
                     out.push(Item {
                         id: ent.id,
                         child: Some(i),
                         layer: placed.layer,
-                        attrs: child_attrs,
+                        attrs: placed.attrs,
                         shapes: vec![(Some(i), shape)],
                     });
                 }

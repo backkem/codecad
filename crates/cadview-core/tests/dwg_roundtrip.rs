@@ -1,6 +1,6 @@
-///! DWG roundtrip tests: load -> save -> compare.
-///!
-///! Run: cargo test -p cadview-core --test dwg_roundtrip -- --nocapture
+//! DWG roundtrip tests: load -> save -> compare.
+//!
+//! Run: cargo test -p cadview-core --test dwg_roundtrip -- --nocapture
 use cadview_core::*;
 use kurbo::Point;
 
@@ -257,7 +257,7 @@ fn roundtrip_real_dwg_bytes() {
     // We don't assert byte equality - DWG format has handles, timestamps, etc.
     // that will differ. This test measures how close we are.
     // What matters is that the reloaded geometry is valid.
-    assert!(doc2.entities.len() > 0, "reloaded doc is empty");
+    assert!(!doc2.entities.is_empty(), "reloaded doc is empty");
 
     // Count what survived
     let count_types = |d: &Document| -> std::collections::BTreeMap<&str, usize> {
@@ -326,6 +326,8 @@ fn roundtrip_styles() {
     if let Some(ent) = doc.entity_mut(id) {
         ent.linetype = Some("Dashed".to_string());
     }
+
+    doc.add_line(Point::new(0.0, 9.0), Point::new(9.0, 9.0), "HIDDEN", None);
 
     // Save and reload
     let tmp = std::env::temp_dir().join("cadview_style_rt.dwg");
@@ -459,23 +461,13 @@ fn roundtrip_styles() {
     );
 
     // ByLayer entity on HIDDEN layer should resolve to blue
-    // (add one to test)
-    let hidden_line = doc2
-        .entities
-        .iter()
-        .find(|e| e.layer == "HIDDEN")
-        .or_else(|| {
-            // If no entity on HIDDEN, skip this check
-            None
-        });
-    if let Some(hl) = hidden_line {
-        let hj = hl.to_json(&doc2);
-        assert_eq!(
-            hj.color,
-            [0, 0, 255],
-            "HIDDEN layer entity should resolve to blue in JSON"
-        );
-    }
+    let hidden_line = doc2.entities.iter().find(|e| e.layer == "HIDDEN");
+    let hj = hidden_line.expect("the HIDDEN line").to_json(&doc2);
+    assert_eq!(
+        hj.color,
+        [0, 0, 255],
+        "HIDDEN layer entity should resolve to blue in JSON"
+    );
 
     println!("Style roundtrip PASSED");
 }

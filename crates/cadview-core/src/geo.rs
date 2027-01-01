@@ -1,7 +1,7 @@
 //! Geometry helper functions. Pure computations, no Document mutation.
 //! All operate on kurbo::Point (f64 coordinates).
 
-use kurbo::Point;
+use kurbo::{BezPath, Point};
 use std::f64::consts::PI;
 
 /// Euclidean distance between two points.
@@ -245,6 +245,22 @@ pub fn signed_area(polygon: &[Point]) -> f64 {
 /// Absolute area of a polygon.
 pub fn area(polygon: &[Point]) -> f64 {
     signed_area(polygon).abs()
+}
+
+/// Split a BezPath with several `MoveTo`s into separate subpaths.
+pub fn split_subpaths(path: &BezPath) -> Vec<BezPath> {
+    let mut subpaths = Vec::new();
+    let mut current = BezPath::new();
+    for el in path.elements() {
+        if matches!(el, kurbo::PathEl::MoveTo(_)) && !current.elements().is_empty() {
+            subpaths.push(std::mem::replace(&mut current, BezPath::new()));
+        }
+        current.push(*el);
+    }
+    if !current.elements().is_empty() {
+        subpaths.push(current);
+    }
+    subpaths
 }
 
 #[cfg(test)]

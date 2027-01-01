@@ -406,8 +406,8 @@ fn cylinder_silhouettes_are_the_tangent_lines() {
 /// each sample toward the eye must agree with the class the piece got.
 #[test]
 fn the_oracle_agrees_with_exact_rays_on_the_corpus() {
-    use cadview_core::solid::corpus::{curved, prismatic};
     use cadview_core::solid::Part;
+    use solid_corpus::{curved, prismatic};
     let entries: Vec<_> = prismatic::entries()
         .into_iter()
         .chain(curved::entries())

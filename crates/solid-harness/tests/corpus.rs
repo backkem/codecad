@@ -12,8 +12,8 @@
 
 use std::time::Instant;
 
-use cadview_core::solid::corpus::{curved, measure, prismatic, CorpusEntry};
 use cadview_core::solid::SolidKernel;
+use solid_corpus::{curved, measure, prismatic, CorpusEntry};
 use solid_harness::kernels::{ArrisKernel, CadKernel};
 use solid_harness::mesh::topology;
 

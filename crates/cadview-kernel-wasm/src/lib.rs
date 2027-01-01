@@ -41,10 +41,7 @@ pub fn call(request: &[u8]) -> Vec<u8> {
 /// A buffer of `len` bytes for the page to write a request into.
 #[no_mangle]
 pub extern "C" fn ck_alloc(len: usize) -> *mut u8 {
-    let mut v = Vec::<u8>::with_capacity(len.max(1));
-    let p = v.as_mut_ptr();
-    std::mem::forget(v);
-    p
+    Box::into_raw(vec![0u8; len].into_boxed_slice()).cast()
 }
 
 /// Free a buffer from [`ck_alloc`].
@@ -53,7 +50,10 @@ pub extern "C" fn ck_alloc(len: usize) -> *mut u8 {
 /// `ptr` and `len` must come from one `ck_alloc` call, freed once.
 #[no_mangle]
 pub unsafe extern "C" fn ck_free(ptr: *mut u8, len: usize) {
-    drop(Vec::from_raw_parts(ptr, 0, len.max(1)));
+    let buffer = std::ptr::slice_from_raw_parts_mut(ptr, len);
+    // SAFETY: the caller passes what `ck_alloc` returned for this `len`, so
+    // this is the boxed slice it leaked, and nobody frees it twice.
+    drop(unsafe { Box::from_raw(buffer) });
 }
 
 /// Answer the request of `len` bytes at `ptr`; returns the reply's length.
@@ -62,7 +62,9 @@ pub unsafe extern "C" fn ck_free(ptr: *mut u8, len: usize) {
 /// `ptr` must point to `len` initialised bytes from [`ck_alloc`].
 #[no_mangle]
 pub unsafe extern "C" fn ck_call(ptr: *const u8, len: usize) -> usize {
-    let request = std::slice::from_raw_parts(ptr, len);
+    // SAFETY: the caller passes `len` initialised bytes of its own buffer,
+    // and nothing writes to it while the call runs.
+    let request = unsafe { std::slice::from_raw_parts(ptr, len) };
     let reply = call(request);
     REPLY.with(|r| {
         let mut r = r.borrow_mut();
@@ -96,6 +98,9 @@ mod tests {
 
     impl Transport for Exports {
         fn call(&self, request: &[u8]) -> Result<Vec<u8>, String> {
+            // SAFETY: `p` is a buffer of the request's length, filled before
+            // the call and freed once; the reply is copied before the next
+            // call replaces it.
             unsafe {
                 let p = ck_alloc(request.len());
                 std::ptr::copy_nonoverlapping(request.as_ptr(), p, request.len());

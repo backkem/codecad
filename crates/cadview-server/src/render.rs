@@ -1,5 +1,5 @@
 //! `cad.render`: render the document to a PNG on disk. One handler for the
-//! sandbox (`script.rs`), the browser RPC (`transport.rs`) and the CLI.
+//! sandbox (`script.rs`), the browser RPC (`rpc.rs`) and the CLI.
 
 use cadview_core::Document;
 use cadview_render::RenderOptions;
@@ -16,23 +16,14 @@ pub const DEFAULT_OUT: &str = "render.png";
 /// Returns `{ok, path, width, height, backend, bytes, ms}`.
 pub fn render_to_file(doc: &Document, args: &str, base: &Path) -> Result<Value, String> {
     let start = Instant::now();
-    let a: Value = if args.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(args).map_err(|e| format!("render: {e}"))?
-    };
-    let out = match a.get("out") {
-        None | Some(Value::Null) => DEFAULT_OUT,
-        Some(Value::String(s)) if !s.is_empty() => s.as_str(),
-        Some(other) => return Err(format!("render: out must be a path, got {other}")),
-    };
+    let (a, out) = crate::doc_io::output_args("render", args, DEFAULT_OUT)?;
     let opts = RenderOptions::from_json(args)?;
     if cadview_core::solid::scene::wants_3d(doc, &a).map_err(|e| format!("render: {e}"))? {
-        return render_3d(doc, &a, &opts, out, base, start);
+        return render_3d(doc, &a, &opts, &out, base, start);
     }
     let rendered = cadview_render::render_png(doc, &opts).map_err(|e| format!("render: {e}"))?;
 
-    let path = write_png(out, base, &rendered.png)?;
+    let path = crate::doc_io::write_output("render", &out, base, &rendered.png)?;
 
     let ms = (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
     tracing::info!(
@@ -57,27 +48,6 @@ pub fn render_to_file(doc: &Document, args: &str, base: &Path) -> Result<Value, 
         "bytes": rendered.png.len(),
         "ms": ms,
     }))
-}
-
-/// Write `png` to `out`, resolved against `base` when relative, creating
-/// its folder. Returns the path written.
-fn write_png(out: &str, base: &Path, png: &[u8]) -> Result<std::path::PathBuf, String> {
-    let path = {
-        let p = Path::new(out);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            base.join(p)
-        }
-    };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("render: create {}: {e}", parent.display()))?;
-        }
-    }
-    std::fs::write(&path, png).map_err(|e| format!("render: write {out}: {e}"))?;
-    Ok(path)
 }
 
 /// The 3D branch of `cad.render`: the document's parts, shaded. Core builds
@@ -151,7 +121,7 @@ fn render_3d(
     };
     let rendered =
         cadview_render3d::render_png(&built.scene, &opts3).map_err(|e| format!("render: {e}"))?;
-    let path = write_png(out, base, &rendered.png)?;
+    let path = crate::doc_io::write_output("render", out, base, &rendered.png)?;
     let ms = (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
     let r1 = |v: f64| (v * 10.0).round() / 10.0;
     let trace = rendered.trace.map(|t| {
@@ -258,9 +228,11 @@ pub fn with_impostors(doc: &mut Document, args: &str) -> Result<String, String> 
         let (black, white) = (on([0, 0, 0])?, on([255, 255, 255])?);
         let mut rgba = vec![0u8; black.rgba.len()];
         for ((o, b), wh) in rgba
-            .chunks_exact_mut(4)
-            .zip(black.rgba.chunks_exact(4))
-            .zip(white.rgba.chunks_exact(4))
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(black.rgba.as_chunks::<4>().0)
+            .zip(white.rgba.as_chunks::<4>().0)
         {
             // On black a pixel is alpha * colour; on white, that plus
             // 1 - alpha (in linear light).

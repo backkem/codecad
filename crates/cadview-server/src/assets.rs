@@ -1,12 +1,8 @@
 //! Asset providers: embedded (compiled-in) or disk-based file serving.
 //!
-//! Feature flags:
-//! - `embedded-dist`:     bake dist/ (frontend + WASM) into the binary
-//! - `embedded-examples`: bake examples/ (drawings, scripts) into the binary
-//!
-//! Without these features the server loads assets from disk at runtime.
-//! CLI `--dist <path>` / `--examples <path>` override to disk regardless
-//! of features.
+//! The feature `embedded-dist` bakes dist/ (frontend + WASM) into the
+//! binary. Without it the server loads assets from disk at runtime. CLI
+//! `--dist <path>` overrides to disk either way.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -33,11 +29,8 @@ impl DiskAssets {
 
 impl AssetProvider for DiskAssets {
     fn get(&self, path: &str) -> Option<Cow<'static, [u8]>> {
-        let file_path = self.root.join(path);
-        if !file_path.starts_with(&self.root) {
-            return None; // path traversal
-        }
-        std::fs::read(&file_path).ok().map(Cow::Owned)
+        let file = crate::paths::resolve_key(&self.root, path).ok()?;
+        std::fs::read(file).ok().map(Cow::Owned)
     }
 }
 
@@ -58,20 +51,6 @@ impl AssetProvider for EmbeddedDist {
     }
 }
 
-// ── Embedded examples ──────────────────────────────────────────────
-
-#[cfg(feature = "embedded-examples")]
-#[derive(rust_embed::RustEmbed)]
-#[folder = "../../examples"]
-struct EmbeddedExamples;
-
-#[cfg(feature = "embedded-examples")]
-impl AssetProvider for EmbeddedExamples {
-    fn get(&self, path: &str) -> Option<Cow<'static, [u8]>> {
-        <Self as rust_embed::RustEmbed>::get(path).map(|f| f.data)
-    }
-}
-
 // ── Constructors ───────────────────────────────────────────────────
 
 /// Default dist provider: embedded if compiled with `embedded-dist`,
@@ -87,20 +66,6 @@ pub fn default_dist() -> anyhow::Result<Box<dyn AssetProvider>> {
         let dir = find_dist_dir()?;
         tracing::info!("Serving dist from disk: {}", dir.display());
         Ok(Box::new(DiskAssets::new(dir)))
-    }
-}
-
-/// Default examples provider: embedded if compiled with
-/// `embedded-examples`, otherwise None.
-pub fn default_examples() -> Option<Box<dyn AssetProvider>> {
-    #[cfg(feature = "embedded-examples")]
-    {
-        tracing::info!("Serving examples from embedded assets");
-        Some(Box::new(EmbeddedExamples))
-    }
-    #[cfg(not(feature = "embedded-examples"))]
-    {
-        None
     }
 }
 
@@ -133,5 +98,26 @@ pub fn content_type(path: &str) -> &'static str {
         Some("svg") => "image/svg+xml",
         Some("json") => "application/json; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_assets_stay_in_their_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("dist");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/app.js"), "app").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "secret").unwrap();
+
+        let assets = DiskAssets::new(root);
+        assert_eq!(assets.get("assets/app.js").unwrap().as_ref(), b"app");
+        assert!(assets.get("../outside.txt").is_none());
+        assert!(assets.get("assets/../../outside.txt").is_none());
+        let absolute = dir.path().join("outside.txt");
+        assert!(assets.get(absolute.to_str().unwrap()).is_none());
     }
 }

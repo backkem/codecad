@@ -2,12 +2,14 @@
 
 use crate::assets::{self, AssetProvider};
 use crate::registry::DocumentRegistry;
+use crate::reply;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 pub struct HttpState {
@@ -100,14 +102,7 @@ async fn bake3d_handler(
     };
     let key = match q.doc {
         Some(k) => k,
-        None => state
-            .registry
-            .lock()
-            .await
-            .list_available()
-            .first()
-            .map(|d| d.id.clone())
-            .unwrap_or_default(),
+        None => state.registry.lock().await.default_key(),
     };
     // Waits for a script running on this document (its result is what a
     // viewer wants), never on the registry; bakes on a blocking thread.
@@ -212,73 +207,138 @@ async fn run_handler(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("json: {e}")).into_response(),
     };
 
-    // Resolve doc_id (default to first available).
+    let timeout = match timeout_param(&params["timeout"]) {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(reply::error(e))).into_response(),
+    };
     let doc_id = match params["doc_id"].as_str() {
         Some(id) => id.to_string(),
-        None => {
-            let reg = state.registry.lock().await;
-            reg.list_available()
-                .first()
-                .map(|d| d.id.clone())
-                .unwrap_or_default()
-        }
+        None => state.registry.lock().await.default_key(),
     };
 
-    let timeout = params["timeout"]
-        .as_f64()
-        .map(std::time::Duration::from_secs_f64);
+    let (sandbox, registry) = (&state.sandbox, &state.registry);
+    let run = if let Some(path) = params["exec"].as_str() {
+        // exec mode: load .js file from disk
+        crate::script::exec_file(sandbox, registry, &doc_id, path, timeout).await
+    } else {
+        // program mode: run inline script
+        let program = params["program"].as_str().unwrap_or("");
+        let base_dir = std::env::current_dir().unwrap_or_default();
+        crate::script::run_script(sandbox, registry, &doc_id, program, &base_dir, timeout).await
+    };
+    match run {
+        Ok(output) => Json(output.to_reply()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(reply::error(e))).into_response(),
+    }
+}
 
-    // exec mode: load .js file from disk
-    if let Some(path) = params["exec"].as_str() {
-        return match crate::script::exec_file(
-            &state.sandbox,
-            &state.registry,
-            &doc_id,
-            path,
-            timeout,
-        )
-        .await
-        {
-            Ok(output) => Json(serde_json::json!({
-                "ok": true,
-                "value": output.value,
-                "stdout": output.stdout,
-                "stderr": output.stderr,
-            }))
-            .into_response(),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response(),
+/// The longest `timeout` a request may ask for, in seconds: a day.
+const MAX_TIMEOUT_SECS: f64 = 86_400.0;
+
+/// The `timeout` of a run in seconds (absent or null: the default).
+fn timeout_param(given: &serde_json::Value) -> Result<Option<Duration>, String> {
+    if given.is_null() {
+        return Ok(None);
+    }
+    given
+        .as_f64()
+        .filter(|s| (0.0..=MAX_TIMEOUT_SECS).contains(s))
+        .map(|s| Some(Duration::from_secs_f64(s)))
+        .ok_or_else(|| {
+            format!("timeout must be a number of seconds from 0 to {MAX_TIMEOUT_SECS}, got {given}")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server on a free port, serving `dist` and the drawings next to it.
+    async fn serve(dir: &std::path::Path) -> std::net::SocketAddr {
+        let store = crate::store::FolderStore::new(dir.to_path_buf());
+        let state = HttpState {
+            dist: Box::new(assets::DiskAssets::new(dir.join("dist"))),
+            cert_hash: vec![1, 2],
+            wt_port: 1,
+            registry: Arc::new(Mutex::new(DocumentRegistry::new(Box::new(store)))),
+            token: "t".into(),
+            sandbox: crate::script::tests::SANDBOX.clone(),
         };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(Arc::new(state))).await });
+        addr
     }
 
-    // program mode: run inline script
-    let program = params["program"].as_str().unwrap_or("");
-    let base_dir = std::env::current_dir().unwrap_or_default();
+    /// Send a request exactly as written (a client library would tidy up
+    /// `..`), and return the status code and the body.
+    async fn send(addr: std::net::SocketAddr, head: &str, body: &str) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "{head} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer t\r\n\
+             Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, body.to_string())
+    }
 
-    match crate::script::run_script(
-        &state.sandbox,
-        &state.registry,
-        &doc_id,
-        program,
-        &base_dir,
-        timeout,
-    )
-    .await
-    {
-        Ok(output) => Json(serde_json::json!({
-            "ok": true,
-            "value": output.value,
-            "stdout": output.stdout,
-            "stderr": output.stderr,
-        }))
-        .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+    #[tokio::test(flavor = "multi_thread")]
+    async fn static_files_come_from_dist_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("dist")).unwrap();
+        std::fs::write(dir.path().join("dist/app.js"), "app").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "secret").unwrap();
+        let addr = serve(dir.path()).await;
+
+        assert_eq!(send(addr, "GET /app.js", "").await, (200, "app".into()));
+        for path in [
+            "/../outside.txt",
+            "/%2e%2e/outside.txt",
+            "/..%2foutside.txt",
+        ] {
+            let (status, body) = send(addr, &format!("GET {path}"), "").await;
+            assert_eq!(status, 404, "{path}: {body}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_timeout_is_a_bad_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = serve(dir.path()).await;
+        for timeout in ["-1", "1e300", "1e19", "\"soon\""] {
+            let body = format!(r#"{{"program":"return 1","timeout":{timeout}}}"#);
+            let (status, reply) = send(addr, "POST /api/run", &body).await;
+            assert_eq!(status, 400, "{timeout}: {reply}");
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert!(
+                reply["error"].as_str().unwrap().contains("timeout"),
+                "{reply}"
+            );
+        }
+        for timeout in ["null", "20", "20.5"] {
+            let body = format!(r#"{{"program":"return 1","timeout":{timeout}}}"#);
+            let (status, reply) = send(addr, "POST /api/run", &body).await;
+            assert_eq!(status, 200, "{timeout}: {reply}");
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(
+                reply,
+                json!({ "ok": true, "value": "1", "stdout": "", "stderr": "" })
+            );
+        }
+    }
+
+    #[test]
+    fn a_timeout_is_never_nan_or_infinite() {
+        // JSON has no way to write these; `json!` turns them into null.
+        assert_eq!(timeout_param(&json!(f64::NAN)), Ok(None));
+        assert_eq!(timeout_param(&json!(0)), Ok(Some(Duration::ZERO)));
+        assert!(timeout_param(&json!(MAX_TIMEOUT_SECS + 1.0)).is_err());
     }
 }

@@ -5,23 +5,55 @@
 
 use crate::store::DocumentStore;
 use anyhow::{Context, Result};
-use cadview_core::sync::SyncDoc;
+use cadview_core::sync::{is_empty_update, SyncDoc};
 use cadview_core::Document;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::{broadcast, Mutex, OwnedMutexGuard};
 
 pub struct DocumentSlot {
     pub document: Document,
     pub sync_doc: SyncDoc,
     pub update_tx: broadcast::Sender<Vec<u8>>,
-    pub client_count: usize,
-    pub last_accessed: Instant,
-    /// Path to the original DWG on disk (for overlay saves preserving AutoCAD infrastructure).
+    /// The DWG on disk the document came from (what `saveDwg` with an
+    /// `overlay` builds on).
     pub source_dwg_path: Option<String>,
+}
+
+impl DocumentSlot {
+    /// Send a Yrs update to every connected client. An update that says
+    /// nothing (empty, or `[0, 0]`: no blocks, no deletions) is not sent.
+    pub fn broadcast(&self, update: Vec<u8>) {
+        if !is_empty_update(&update) {
+            // An error only means that no client is connected.
+            let _ = self.update_tx.send(update);
+        }
+    }
+
+    /// Replace the whole document (a file was loaded) and tell the clients.
+    pub fn replace_document(&mut self, new_doc: Document) -> Result<()> {
+        let sv_before = self.sync_doc.state_vector();
+        self.sync_doc.populate_from_document(&new_doc);
+        let update = self.sync_doc.encode_diff(&sv_before)?;
+        self.document.replace_keeping_solids(new_doc);
+        self.broadcast(update);
+        Ok(())
+    }
+
+    /// Apply a client's Yrs update and pass it on. The sender gets its own
+    /// update back too; applying one twice changes nothing.
+    pub fn apply_client_update(&mut self, update: Vec<u8>) -> Result<()> {
+        if is_empty_update(&update) {
+            return Ok(());
+        }
+        self.sync_doc.apply_update(&update)?;
+        let rebuilt = self.sync_doc.to_document();
+        self.document.replace_keeping_solids(rebuilt);
+        self.broadcast(update);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,7 +69,6 @@ pub struct DocumentInfo {
 pub struct DocumentRegistry {
     slots: HashMap<String, DocumentSlot>,
     store: Box<dyn DocumentStore>,
-    next_server_client_id: u64,
     /// One lock per document key, see [`lock_document`].
     doc_locks: HashMap<String, Arc<Mutex<()>>>,
 }
@@ -47,7 +78,6 @@ impl DocumentRegistry {
         Self {
             slots: HashMap::new(),
             store,
-            next_server_client_id: 1,
             doc_locks: HashMap::new(),
         }
     }
@@ -66,7 +96,7 @@ impl DocumentRegistry {
     /// (for client-created new drawings that sync to the server).
     pub fn get_or_load(&mut self, key: &str) -> Result<&mut DocumentSlot> {
         if !self.slots.contains_key(key) {
-            let doc = if self.store.exists(key) {
+            let (doc, source) = if self.store.exists(key) {
                 let bytes = self
                     .store
                     .load(key)
@@ -74,43 +104,14 @@ impl DocumentRegistry {
                 let doc = cadview_core::load_dwg_bytes(&bytes)
                     .with_context(|| format!("parsing DWG '{}'", key))?;
                 tracing::info!("Loaded '{}': {} entities", key, doc.entities.len());
-                doc
+                (doc, self.store.resolve_path(key))
             } else {
                 tracing::info!("Created empty slot for '{}'", key);
-                Document::new()
+                (Document::new(), None)
             };
-            let mut doc = doc;
-            doc.solids = crate::solids::env();
-
-            let client_id = self.next_server_client_id;
-            self.next_server_client_id += 1;
-            let sync_doc = SyncDoc::new(client_id);
-            sync_doc.populate_from_document(&doc);
-
-            let (update_tx, _) = broadcast::channel(64);
-
-            let source_dwg_path = if self.store.exists(key) {
-                self.store.resolve_path(key)
-            } else {
-                None
-            };
-
-            self.slots.insert(
-                key.to_string(),
-                DocumentSlot {
-                    document: doc,
-                    sync_doc,
-                    update_tx,
-                    client_count: 0,
-                    last_accessed: Instant::now(),
-                    source_dwg_path,
-                },
-            );
+            self.insert(key.to_string(), doc, source);
         }
-
-        let slot = self.slots.get_mut(key).unwrap();
-        slot.last_accessed = Instant::now();
-        Ok(slot)
+        Ok(self.slots.get_mut(key).expect("loaded above"))
     }
 
     /// Get a loaded slot without triggering a load.
@@ -123,33 +124,24 @@ impl DocumentRegistry {
         self.slots.get_mut(key)
     }
 
-    /// Insert a pre-loaded document (e.g. from CLI arg).
+    /// Insert a loaded document under `key`, replacing what was there.
     pub fn insert(
         &mut self,
         key: String,
-        doc: Document,
+        mut doc: Document,
         source_dwg_path: Option<String>,
     ) -> &mut DocumentSlot {
-        let mut doc = doc;
         doc.solids = crate::solids::env();
-        let client_id = self.next_server_client_id;
-        self.next_server_client_id += 1;
-        let sync_doc = SyncDoc::new(client_id);
+        let sync_doc = SyncDoc::with_random_id();
         sync_doc.populate_from_document(&doc);
         let (update_tx, _) = broadcast::channel(64);
-
-        self.slots.insert(
-            key.clone(),
-            DocumentSlot {
-                document: doc,
-                sync_doc,
-                update_tx,
-                client_count: 0,
-                last_accessed: Instant::now(),
-                source_dwg_path,
-            },
-        );
-        self.slots.get_mut(&key).unwrap()
+        let slot = DocumentSlot {
+            document: doc,
+            sync_doc,
+            update_tx,
+            source_dwg_path,
+        };
+        self.slots.entry(key).insert_entry(slot).into_mut()
     }
 
     /// List all documents from the store, enriched with loaded status.
@@ -176,11 +168,13 @@ impl DocumentRegistry {
             .collect()
     }
 
-    /// Decrement client count for a document.
-    pub fn release(&mut self, key: &str) {
-        if let Some(slot) = self.slots.get_mut(key) {
-            slot.client_count = slot.client_count.saturating_sub(1);
-        }
+    /// The document a request means when it names none: the first one in the
+    /// store ("" when there is none).
+    pub fn default_key(&self) -> String {
+        self.list_available()
+            .first()
+            .map(|d| d.id.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -212,6 +206,17 @@ pub async fn with_document_blocking<R: Send + 'static>(
     f: impl FnOnce(&mut Document) -> R + Send + 'static,
 ) -> Result<R, String> {
     let _held = lock_document(registry, key).await;
+    with_held_document_blocking(registry, key, load, f).await
+}
+
+/// [`with_document_blocking`] for a caller that already holds the document
+/// ([`lock_document`]).
+pub async fn with_held_document_blocking<R: Send + 'static>(
+    registry: &Arc<Mutex<DocumentRegistry>>,
+    key: &str,
+    load: bool,
+    f: impl FnOnce(&mut Document) -> R + Send + 'static,
+) -> Result<R, String> {
     let mut doc = {
         let mut reg = registry.lock().await;
         let slot = if load {
@@ -231,14 +236,7 @@ pub async fn with_document_blocking<R: Send + 'static>(
     if let Some(slot) = registry.lock().await.get_mut(key) {
         slot.document = doc;
     }
-    result.map_err(|panic| {
-        let what = panic
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "panic".to_string());
-        format!("internal error: {what}")
-    })
+    result.map_err(crate::reply::panic_message)
 }
 
 #[cfg(test)]
@@ -270,16 +268,22 @@ mod tests {
     }
 
     #[test]
-    fn release_decrements_count() {
+    fn a_trivial_client_update_is_not_passed_on() {
         let (_dir, mut reg) = make_test_registry();
         let slot = reg.insert("x.dwg".to_string(), Document::new(), None);
-        slot.client_count = 3;
-        reg.release("x.dwg");
-        assert_eq!(reg.get("x.dwg").unwrap().client_count, 2);
-        reg.release("x.dwg");
-        reg.release("x.dwg");
-        reg.release("x.dwg"); // saturates at 0
-        assert_eq!(reg.get("x.dwg").unwrap().client_count, 0);
+        let mut rx = slot.update_tx.subscribe();
+        slot.apply_client_update(vec![]).unwrap();
+        slot.apply_client_update(vec![0, 0]).unwrap();
+        assert!(rx.try_recv().is_err());
+
+        let client = SyncDoc::new(99);
+        let line = r#"{"start":[0,0],"end":[1,0]}"#;
+        let (_, update) = client
+            .apply_mutation(&mut Document::new(), "addLine", line)
+            .unwrap();
+        slot.apply_client_update(update.clone()).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), update);
+        assert_eq!(slot.document.entities.len(), 1);
     }
 
     #[test]

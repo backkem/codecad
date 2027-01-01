@@ -84,6 +84,20 @@ impl FolderStore {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
     }
+
+    /// The drawing `key` names: an existing .dwg file inside the folder.
+    fn file(&self, key: &str) -> Result<PathBuf, String> {
+        let file = crate::paths::resolve_key(&self.root, key)?;
+        if !file.is_file() || !is_dwg(&file) {
+            return Err(format!("not a .dwg file: '{key}'"));
+        }
+        Ok(file)
+    }
+}
+
+fn is_dwg(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dwg"))
 }
 
 impl DocumentStore for FolderStore {
@@ -95,39 +109,17 @@ impl DocumentStore for FolderStore {
     }
 
     fn load(&self, key: &str) -> Result<Vec<u8>> {
-        let file_path = self
-            .root
-            .join(key.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if !file_path.starts_with(&self.root) {
-            anyhow::bail!("path traversal rejected: '{}'", key);
-        }
-        std::fs::read(&file_path).with_context(|| format!("reading {}", file_path.display()))
+        let file = self.file(key).map_err(anyhow::Error::msg)?;
+        std::fs::read(&file).with_context(|| format!("reading {}", file.display()))
     }
 
     fn exists(&self, key: &str) -> bool {
-        let file_path = self
-            .root
-            .join(key.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if !file_path.starts_with(&self.root) || !file_path.is_file() {
-            return false;
-        }
-        file_path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("dwg"))
+        self.file(key).is_ok()
     }
 
     fn resolve_path(&self, key: &str) -> Option<String> {
-        let file_path = self
-            .root
-            .join(key.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if file_path.starts_with(&self.root) && file_path.is_file() {
-            file_path
-                .canonicalize()
-                .ok()
-                .map(|p| p.to_string_lossy().to_string())
-        } else {
-            None
-        }
+        let file = self.file(key).ok()?;
+        Some(file.to_string_lossy().to_string())
     }
 }
 
@@ -139,17 +131,13 @@ fn collect_dwg_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(
         let path = entry.path();
         if ft.is_dir() {
             collect_dwg_files(root, &path, out)?;
-        } else if ft.is_file() {
-            if let Some(ext) = path.extension() {
-                if ext.eq_ignore_ascii_case("dwg") {
-                    let rel = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    out.push(rel);
-                }
-            }
+        } else if ft.is_file() && is_dwg(&path) {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(rel);
         }
     }
     Ok(())
@@ -197,5 +185,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FolderStore::new(dir.path().to_path_buf());
         assert!(!store.exists("../../etc/passwd"));
+    }
+
+    #[test]
+    fn folder_store_never_reads_a_drawing_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("drawings");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("in.dwg"), b"in").unwrap();
+        fs::write(dir.path().join("out.dwg"), b"out").unwrap();
+        let absolute = dir.path().join("out.dwg");
+
+        let store = FolderStore::new(root);
+        for key in ["../out.dwg", absolute.to_str().unwrap()] {
+            assert!(!store.exists(key), "{key}");
+            assert!(store.load(key).is_err(), "{key}");
+            assert!(store.resolve_path(key).is_none(), "{key}");
+        }
+        assert!(store.exists("in.dwg"));
+        assert!(store.resolve_path("in.dwg").is_some());
     }
 }

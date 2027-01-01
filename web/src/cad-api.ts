@@ -1945,9 +1945,14 @@ export function buildCadApi({
     /**
      * Save as DWG. Entity attributes are kept as extended data; the result's
      * `attrs` says what was kept and what DWG cannot hold (block definition
-     * attributes).
+     * attributes), and `entities` how many entities were written.
+     *
+     * Default: the whole document. With `overlay` (layer name prefixes, e.g.
+     * `["E_"]`): the DWG the document was opened from as it is on disk, plus
+     * the entities on layers with one of these prefixes.
      */
-    saveDwg: (path = "output.dwg") => rpc("saveDwg", { path }),
+    saveDwg: (path = "output.dwg", opts: { overlay?: string[] } = {}) =>
+      rpc("saveDwg", { ...opts, path }),
     /** The whole document as lossless JSON (attributes, blocks, ids, styles). */
     saveJson: (path = "document.json") => rpc("saveJson", { path }),
     /** Replace the document with one saved by saveJson. */

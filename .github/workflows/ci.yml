@@ -21,8 +21,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: each Rust release adds lints, and with warnings denied a new
+      # one would fail code that has not changed. Raise it on purpose.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.101.0
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 

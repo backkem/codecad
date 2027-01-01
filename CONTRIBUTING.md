@@ -58,6 +58,7 @@ wasm32 and native targets.
 ## Code style
 
 - `cargo clippy --workspace --all-targets` must pass with zero warnings.
+  CI runs it with the Rust version pinned in `.github/workflows/ci.yml`.
 - TypeScript: `pnpm lint` (Biome) must pass.
 - Geometry in the document model is always abstract/mathematical (arcs as
   center+radius+angles, curves as BezPaths). Flattening happens at render

@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn cancelled_init_fails_waiters() {
         let waiter = {
-            let mut owner = Box::pin(get_or_init(&TEST_SLOT, || counted(false)));
+            let mut owner = std::pin::pin!(get_or_init(&TEST_SLOT, || counted(false)));
             let waker = std::task::Waker::noop();
             let mut cx = Context::from_waker(waker);
             assert!(owner.as_mut().poll(&mut cx).is_pending());

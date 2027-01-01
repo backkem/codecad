@@ -13,6 +13,9 @@ env:
   WASM_BINDGEN_VERSION: "0.2.130"
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   # Build the browser bundle once. It is baked into every platform binary,
   # so it only needs building on one runner. The script sandbox's JS engine
   # comes with the codelib crate.
@@ -35,7 +38,7 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: latest
+          version: 12
 
       - uses: actions/setup-node@v4
         with:
@@ -58,7 +61,7 @@ jobs:
           retention-days: 1
 
   build:
-    needs: assets
+    needs: [ci, assets]
     strategy:
       fail-fast: false
       matrix:

@@ -24,10 +24,6 @@ build-server: build-sandbox-api
 build-packed: build-wasm build-web build-sandbox-api
     cargo build -p cadview-server --release --features embedded-dist
 
-# Build packed binary with examples too
-build-packed-full: build-wasm build-web build-sandbox-api
-    cargo build -p cadview-server --release --features embedded-dist,embedded-examples
-
 # Package an all-in-one release archive for the host platform.
 # Mirrors .github/workflows/release.yml; tag defaults to "dev".
 package tag="dev": build-wasm clean-dist build-web build-sandbox-api build-packed
@@ -110,12 +106,20 @@ rebuild: build-wasm build-web build-server
 run file:
     RUST_LOG=info cargo run -p cadview-server --release -- "{{file}}"
 
-# Run tests
+# Run the tests (the kernel harness is separate: test-solids)
 test:
-    cargo test -p cadview-core
-    cargo test -p cadview-render
-    cargo test -p cadview-web
-    cargo test -p cadview-server
+    cargo test --workspace --exclude cadview-solid --exclude solid-harness
+
+# Run the kernel adapter's tests and the solid harness (release, minutes)
+test-solids:
+    cargo test --release -p cadview-solid -p solid-harness
+
+# Everything CI lints
+lint:
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --target wasm32-unknown-unknown -p cadview-web -p cadview-kernel-wasm -- -D warnings
+    cd web && pnpm lint && pnpm exec tsc --noEmit -p .
 
 # Dev mode (Vite HMR, no server)
 dev:

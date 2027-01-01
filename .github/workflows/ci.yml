@@ -1,0 +1,114 @@
+name: CI
+
+# Lints and tests. The release workflow calls this one, so a tag is never
+# built from code that fails it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy (native, all targets)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Clippy (browser crates, wasm32)
+        run: >
+          cargo clippy --locked --target wasm32-unknown-unknown
+          -p cadview-web -p cadview-kernel-wasm -- -D warnings
+
+      - name: Server without a GPU backend
+        run: cargo check --locked -p cadview-server --no-default-features
+
+  # The crates around the document: fast, in debug (overflow checks on).
+  # GPU tests print SKIPPED and pass on a runner without an adapter.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+
+      - name: Tests
+        run: >
+          cargo test --locked --workspace --no-fail-fast
+          --exclude cadview-solid --exclude solid-harness
+
+  # The kernel adapter and its harness, optimised: the scoreboards and the
+  # mutants take minutes in release and far longer in debug.
+  test-solids:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-solids
+
+      - name: Tests
+        run: >
+          cargo test --locked --release --no-fail-fast
+          -p cadview-solid -p solid-harness
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Types
+        run: pnpm exec tsc --noEmit -p .
+
+      # cad-client/cad-api-setup.js is committed (the server embeds it), so
+      # it must be what the current cad-api.ts builds to.
+      - name: The committed sandbox API is up to date
+        run: |
+          pnpm exec vite build --config vite.sandbox.config.ts
+          git diff --exit-code -- ../cad-client

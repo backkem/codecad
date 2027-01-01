@@ -759,7 +759,7 @@ for the first time:
 So the working render is a small rasterizer of our own in
 `cadview-render3d` (§9.1's `KissBackend` row becomes `RasterRenderer`),
 and the decisions it needs (normals, edges, camera, shading, tone curve)
-live in `cadview-core/src/scene3d.rs`. Every face pixel it draws equals
+live in `cadview-core/src/scene3d/`. Every face pixel it draws equals
 core's reference `shade` plus `tone_map`, which a Kiss3d backend could
 not offer. The `Renderer3d` trait lets a frame take several calls, so
 the presentation render can be Kiss3d's `RayTracer` behind the same
@@ -842,7 +842,7 @@ by 0.08 % (inside the noise); a glass sphere in sunlight loses its caustic,
 6.6 % of the image's mean (a known bias: caustics from a small sun reach a
 path tracer only through rare paths).
 
-What a second backend must agree on lives in `scene3d.rs`: the physical
+What a second backend must agree on lives in `scene3d/`: the physical
 `Material` (transmission, index of refraction, emission, clear coat, a
 procedural `Pattern`), `pattern_albedo`, `pattern_roughness`,
 `streak_direction`, the `Environment` (dome and `Sun`, with the sun's

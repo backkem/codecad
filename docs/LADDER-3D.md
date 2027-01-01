@@ -67,7 +67,7 @@ Each rung is built by a **builder/tester pair** and sized at **≤ about 2 weeks
 
 | Rung | Content | Done when |
 |---|---|---|
-| **3D0a** kernel boundary and prismatic corpus | `cadview-core/src/solid/`: the `PartDef`, `Feature`, `Profile2d` and `EdgeSel` types (no sync yet), the `SolidKernel` trait and `ArrisKernel` pinned to an exact version (`=0.11.1`). A **prismatic corpus** with closed-form volume and bbox per entry:<br>• board<br>• board with through hole<br>• dado<br>• rabbet<br>• mortise and tenon pair<br>• half-lap<br>• counterbored hole<br>• chamfered slab | `cargo test -p cadview-core solid::corpus::prismatic` passes. Every entry is a valid B-rep, and its volume matches the closed form to ≤ 1e-9 relative. The bbox matches to 1e-9 mm. Per-entry native timings are recorded in the test output. |
+| **3D0a** kernel boundary and prismatic corpus | `cadview-core/src/solid/`: the `PartDef`, `Feature`, `Profile2d` and `EdgeSel` types (no sync yet), the `SolidKernel` trait and `ArrisKernel` pinned to an exact version (`=0.11.1`). A **prismatic corpus** with closed-form volume and bbox per entry:<br>• board<br>• board with through hole<br>• dado<br>• rabbet<br>• mortise and tenon pair<br>• half-lap<br>• counterbored hole<br>• chamfered slab | `cargo test -p solid-corpus` passes. Every entry is a valid B-rep, and its volume matches the closed form to ≤ 1e-9 relative. The bbox matches to 1e-9 mm. Per-entry native timings are recorded in the test output. |
 | **3D0b** curved corpus, Truck and wasm | Curved corpus entries:<br>• fully rounded board<br>• tapered leg (loft)<br>• turned leg (revolve with beads and coves)<br>• swept handrail<br><br>`TruckKernel` behind the `kernel-truck` feature (no fillets). A wasm runner `node scripts/solid-corpus.mjs`, built the same way as `research/3d-smoke/`.<br><br>**Changed in the build (see "3D0b: what landed"):** the Truck cross-check is dropped, because cad-kernel 0.15.0 in the test harness fills the second-kernel role (with fillets); the wasm runner is a wasmtime host in the harness, since there is no Node on the build machine; corpus names are general shapes (rounded slab, tapered square bar, revolved profile, swept round bar). | Curved entries match the closed form to ≤ 1e-6 relative. Truck agrees with arris to ≤ 1e-6 relative on every non-filleted entry (`cargo test -p cadview-core --features kernel-truck solid::corpus`). The wasm runner passes the full corpus and prints per-entry timings. A table of native and wasm timings and the `cadview-web` wasm size delta is committed in `docs/research/3d-corpus-timings.md`. Any entry arris refuses is listed there, with an upstream issue link. |
 | **3D1a** parts in the document | Yrs maps `partdefs`, `parts`, `materials`, `assets` and `scene3d`. A content-hashed evaluation cache. Undo/redo covers parts. JSON save/load includes parts, and DWG export ignores them. Flat-part API in `cad_call` and `cad-api.ts`: `board`, `subtract`, `hole`, `pocket`, `move3d`, `copy3d`, `material`, `parts`.<br><br>**Changed in the build (see "3D1a: what landed"):** a general shape API instead of the flat-part one (`board`, `pocket` and `material` are library code or later rungs, design 4.0); two maps (`partdefs`, `parts`), not five; the DWG check compares 2D content, not bytes. | A core test runs two Yrs peers. One applies a script that builds the bookshelf parts, and the other converges to byte-identical `partdefs`/`parts` maps. `cad.parts()` returns identical bboxes and volumes on both. `saveDwg` output for a document with parts is byte-identical to the same document without them. `undo()` after a `subtract` restores the previous volume exactly. |
 | **3D1b** general features and checks | `extrude` (with taper), `revolve`, `union`, `intersect`, `rotate3d`, `measure3d`, `interference`. `describe()` reports parts. `POST /api/run` runs 3D scripts in the sandbox. | Via `curl /api/run`, the bookshelf script with one shelf 2 mm too long gets back exactly one interference record (the right pair, volume equal to the closed form to 1e-6 relative). With the correct shelf it gets none. `measure3d` between two parallel boards returns the gap to 1e-9 mm. A turned leg built by `revolve` matches its 3D0b corpus volume. |
@@ -122,7 +122,7 @@ Each rung is built by a **builder/tester pair** and sized at **≤ about 2 weeks
   of every edge curve, and the interior extremes of sphere and torus faces
   kept when they lie on the face (plane, cylinder and cone faces take their
   extremes on their edges). NURBS edges and faces are refused there.
-- **Gate.** `cargo test -p cadview-core solid::corpus::prismatic` passed
+- **Gate.** `cargo test -p solid-corpus` passed
   (since the first harness slice: `cargo test -p solid-harness --test
   corpus`).
   All 9 parts (8 entries, the mortise and tenon entry has two) are valid
@@ -166,7 +166,7 @@ Each rung is built by a **builder/tester pair** and sized at **≤ about 2 weeks
 
 ### 3D0b: what landed (2026-11-18)
 
-- **Curved corpus** (`cadview-core/src/solid/corpus/curved.rs`, kernel
+- **Curved corpus** (`solid-corpus/src/curved.rs`, kernel
   neutral, named in general shape language): a 400 x 200 x 20 slab with
   all 12 edges rounded r = 4, a tapered square bar (ruled loft from 40 x
   40 to 24 x 24 over 300), a revolved profile with a bead and a cove (one
@@ -356,7 +356,7 @@ orbit input, React toggle, perf harness) is still open, and so are scene
 sync from `Document`, the server `render` RPC and `cad.render` for 3D
 (3D6b).
 
-- **Core.** `cadview-core/src/scene3d.rs` decides everything once:
+- **Core.** `cadview-core/src/scene3d/` decides everything once:
   `RenderMesh` derives normals from a bare `TriMesh` (angle-weighted,
   split at a 40° crease angle) and classifies its edges with the same
   angle; `build_frame` adds the smooth edges that are silhouettes from
@@ -402,7 +402,7 @@ sync from `Document`, the server `render` RPC and `cad.render` for 3D
 
 The working render against the list in `docs/3d-examples.md`, on
 procedural meshes (the example recipes come later). Every parameter a
-second backend would have to agree on is in `scene3d.rs`; the raster
+second backend would have to agree on is in `scene3d/`; the raster
 backend only carries it out.
 
 - **Outlines on any background.** 3D renders default to a light neutral
@@ -474,7 +474,7 @@ What each simplifies is listed in 3d-examples.md.
 - **Render changes.** Three more isometric corners (`iso-sw`, `iso-ne`,
   `iso-nw`): the play tower's stairs are edge-on from `iso`. `clipMode:
   "all"` removes only what lies beyond every clip plane, so two planes
-  give a quarter cutaway (`ClipMode` in `scene3d.rs`, the shader's
+  give a quarter cutaway (`ClipMode` in `scene3d/`, the shader's
   removal test, cut line and cut depth). A part's palette colour follows
   its place in the document, so views that `select` some parts keep the
   colours of the full view. `any` mode renders as before (the existing
@@ -700,7 +700,7 @@ machine); every first-slice test passes unchanged in substance.
   of the open floor's light against the closed form 0.9216. A thick glass
   body's focused caustic is not drawn (the clamp removed most of it before;
   the glass sphere in the sun now loses 0.13 % to the clamp, was 6.6 %).
-- **Portals** (`Portal` in `scene3d.rs`, render option `portals`): up to
+- **Portals** (`Portal` in `scene3d/`, render option `portals`): up to
   four rectangles through which the dome is sampled directly, weighted
   against BSDF sampling. A closed room lit by a uniform sky through a
   ceiling opening: the floor matches the form factor within 0.02 % at 256

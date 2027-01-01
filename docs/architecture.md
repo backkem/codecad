@@ -53,11 +53,11 @@ heavyweight desktop software. We want to:
  │  Vello/egui renderer     │  RPC          │ Per document:            │
  │  hidden layers           │  streams      │  Document + SyncDoc      │
  │                          │               │  broadcast channel       │
- │ cad.ts typed API         │               │  client count            │
+ │ cad.ts typed API         │               │                          │
  └──────────────────────────┘               │                          │
-                                            │ Sandbox (Wasmtime)       │
-  curl / MCP / cad.exec()                   │  JS via custom WIT       │
-  POST /api/run ───────────────────────────►│  cad-call, read-file     │
+                                            │ Sandbox (codelib)        │
+  curl / MCP / cad.exec()                   │  JS engine in wasmtime   │
+  POST /api/run ───────────────────────────►│  host.call: cad, files   │
                                             │  batch -> Yrs broadcast  │
                                             └──────────────────────────┘
 ```
@@ -69,7 +69,7 @@ heavyweight desktop software. We want to:
 | Tier | Meaning | Count |
 |------|---------|-------|
 | Open | In memory, syncing via Yrs over WebTransport | N (all open sessions) |
-| Visible | Has a `<canvas>` + eframe WebRunner rendering it | M (currently 1, future: split view) |
+| Visible | Has a `<canvas>` and a renderer drawing it | M (currently 1, future: split view) |
 | JS target | Which session `cad.*` calls operate on | 1 (set by `cad.useSession()`) |
 
 ### Document lifecycle
@@ -100,7 +100,7 @@ S3-like flat key space. Keys are slash-separated paths
 | Implementation | CLI usage | Behavior |
 |---------------|-----------|----------|
 | `SingleFileStore` | `cadview-server file.dwg` | One key, pre-loaded |
-| `FolderStore` | `cadview-server --dir ./drawings/` | Recursive scan, lazy load |
+| `FolderStore` | `cadview-server ./drawings/` | Recursive scan, lazy load |
 | `FolderStore` | `cadview-server` (no args) | Scans cwd |
 
 `DocumentRegistry` wraps the store. `get_or_load(key)` lazy-loads
@@ -109,32 +109,8 @@ get empty slots created automatically.
 
 ## Crate layout
 
-```
-Cargo.toml                    # workspace (core, web, server)
-crates/
-    cadview-core/             # pure Rust, platform-independent
-      src/lib.rs              # Document, DWG loading, cad_call, bincode serde
-      src/sync.rs             # Yrs CRDT sync (SyncDoc)
-      src/geo.rs              # geometry helpers
-      src/text.rs             # skrifa glyph outlines -> polylines
-    cadview-web/              # wasm-bindgen target (browser renderer)
-      src/main.rs             # SessionRegistry, egui renderer, wasm-bindgen exports
-      src/vello_render.rs     # Vello GPU renderer, demand-driven rAF, input, BezPath cache
-    cadview-server/           # native Rust server
-      src/main.rs             # HTTP + WebTransport entry point
-      src/store.rs            # DocumentStore trait, SingleFileStore, FolderStore
-      src/registry.rs         # DocumentRegistry, lazy load, per-doc broadcast
-      src/http.rs             # axum: dist/, /api/documents, auth middleware
-      src/transport.rs        # WebTransport: stream classification, sync, RPC
-  web/                        # frontend (TypeScript + React + Vite)
-    src/cad.ts                # cad.* API, session mgmt, per-session sync
-    src/App.tsx               # tabs, viewports, layers, drag-drop
-    src/TabBar.tsx            # tab strip
-    src/DocumentPicker.tsx    # file list + folder grouping + new drawing
-    src/ViewportContainer.tsx # per-session canvas + eframe lifecycle
-    src/LayerPanel.tsx        # layer visibility toggles
-  dist/                       # build output
-```
+See [AGENTS.md](../AGENTS.md), "Crate layout": one annotated tree, kept in
+one place.
 
 ## DWG parsing
 
@@ -165,13 +141,12 @@ first message:
 |--------------|------|----------|
 | JSON with `method` field | RPC | One-shot request/response, `doc_id` field routes to document |
 | JSON with `{type:"document", id}` | Sync header | Long-lived Yrs sync for the named document |
-| Raw binary | Legacy sync | Falls back to first loaded document |
 
 ### Per-document sync
 
 Each document gets its own sync stream + `tokio::sync::broadcast`
 channel. Multiple documents can sync simultaneously on one WT
-connection. Client count tracked per slot for future LRU eviction.
+connection.
 
 ### Sync handshake
 
@@ -179,14 +154,46 @@ connection. Client count tracked per slot for future LRU eviction.
 2. Client sends Yrs state vector
 3. Server sends update (diff against client SV)
 4. Server sends its state vector
-5. Client sends its update
+5. Client sends its update. The browser leaves this message empty and
+   sends what the server is missing as its first ordinary update instead
 6. Continuous: mutations on either side produce Yrs deltas, sent over
-   the sync stream. Server broadcasts to other peers on same document.
+   the sync stream. The server applies each one and broadcasts it, byte
+   for byte, to every client of the document, its sender included. An
+   update that says nothing is neither sent nor broadcast.
+
+The browser side is `web/src/sync.ts`. The echo of its own update tells a
+page that the server has applied it: a save, render or other server call
+first sends the pending edits of every session and waits for the echo of
+the current one (up to 5 s, then it goes ahead with a console warning).
+When the connection is lost, one loop reconnects (after 1 s, doubling up to
+30 s) and syncs every open session again. A stream that ends on its own is
+reopened the same way. Edits made in between are sent by the handshake.
+
+### Peers and ids
+
+Peers edit at the same time without asking each other, so two things must
+differ between them:
+
+- **The Yrs client id.** Yrs numbers each peer's edits under it. Two peers
+  with one id never converge. `SyncDoc::with_random_id` picks a random one
+  per peer and lifetime.
+- **The ids of new entities, parts and definitions.** An id is a `u64`:
+  `(tag << 32) | counter`. The server, scripts, files and standalone pages
+  have tag 0, so their ids are `e_1`, `e_2`, ... A page that syncs takes a
+  random 20-bit tag per document, so an entity drawn there is called, say,
+  `e_2985002270720002`. The counter is one past the largest counter seen
+  from any peer, and never goes back, not on undo either. Ids stay below
+  2^53, so JavaScript numbers hold them.
+
+Draw order is (counter, tag), not the plain number: `ids::draw_order` in
+cadview-core, which also documents the scheme in full (`src/ids.rs`).
 
 ### Auth
 
 - **HTTP**: `Authorization: Bearer <token>` on `/api/*` routes
-- **WebTransport**: token injected into HTML via `window.__CADVIEW_TOKEN`
+- **WebTransport**: no token. Like HTTP, it listens on the loopback
+  addresses only, and a page needs the certificate hash the server puts
+  into the HTML
 - **Default**: `CADVIEW_TOKEN` env var, falls back to `"cadview-local-dev"`
 
 ## Rendering

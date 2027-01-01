@@ -254,7 +254,8 @@ cad.addPolyline([[0,0,0.5], [10,0]], { closed })     // [x, y, bulge] -> arc seg
 
 ```js
 await cad.save("output.json")         // save as JSON to server disk
-await cad.saveDwg("output.dwg")       // save as DWG to server disk
+await cad.saveDwg("output.dwg")       // save the whole document as DWG to server disk
+await cad.saveDwg("output.dwg", { overlay: ["E_"] }) // the DWG it was opened from, plus layers E_*
 await cad.savePdf("output.pdf", { colors: "paper" })  // one-page PDF, fitted to A4 landscape
 await cad.savePdf("output.pdf", { lineweights: true }) // stroke at each entity's lineweight where one is set
 await cad.savePdf("output.pdf", { skipLayers: ["CONSTRUCTION"] }) // leave layers out by name

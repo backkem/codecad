@@ -2,9 +2,11 @@
 
 ## Prerequisites
 
-- **Rust** (nightly toolchain, wasm32-unknown-unknown target)
-- **wasm-bindgen-cli**: `cargo install wasm-bindgen-cli`
-- **Node.js** (20+) and **pnpm**
+- **Rust** (stable toolchain) with the browser target:
+  `rustup target add wasm32-unknown-unknown`
+- **wasm-bindgen-cli**, in the version of the `wasm-bindgen` crate in
+  `Cargo.lock`: `cargo install wasm-bindgen-cli --version <version>`
+- **Node.js** (22+) and **pnpm** (10+)
 - **just** (task runner): `cargo install just`
 - **codelib**: the server's script sandbox, fetched by cargo as a git
   dependency (no checkout needed). Its JS engine is prebuilt; the first server start
@@ -29,7 +31,7 @@ AND `just build-web` (Vite hashes the WASM filename).
 RUST_LOG=info cargo run -p cadview-server --release -- path/to/file.dwg
 
 # Serve a folder of DWGs
-RUST_LOG=info cargo run -p cadview-server --release -- --dir ./drawings/
+RUST_LOG=info cargo run -p cadview-server --release -- ./drawings/
 
 # Frontend dev mode (Vite HMR, no server)
 cd web && pnpm dev
@@ -38,10 +40,10 @@ cd web && pnpm dev
 ## Running tests
 
 ```bash
-just test           # all crates
-cargo test -p cadview-core
-cargo test -p cadview-web
-cargo test -p cadview-server
+just lint           # formatting, clippy, Biome, types: what CI checks
+just test           # every crate except the two below
+just test-solids    # kernel adapter and solid harness, release, minutes
+cargo test -p cadview-core   # one crate
 ```
 
 ## Project layout
@@ -55,7 +57,7 @@ wasm32 and native targets.
 
 ## Code style
 
-- `cargo clippy` must pass with zero warnings.
+- `cargo clippy --workspace --all-targets` must pass with zero warnings.
 - TypeScript: `pnpm lint` (Biome) must pass.
 - Geometry in the document model is always abstract/mathematical (arcs as
   center+radius+angles, curves as BezPaths). Flattening happens at render
@@ -66,6 +68,7 @@ wasm32 and native targets.
 ## Pull requests
 
 - Keep PRs focused: one feature or fix per PR.
-- Include tests for new `cad_call` methods (see `cadview-core/src/dispatch.rs`
-  tests for examples).
-- Run `just test` before pushing.
+- Include tests for new `cad_call` methods, next to the method in
+  `cadview-core/src/dispatch/`.
+- Run `just lint` and `just test` before pushing, and `just test-solids`
+  when you touch solid parts or the kernel adapter. CI runs all three.

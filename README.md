@@ -100,20 +100,28 @@ just build   # WASM + frontend + server
 RUST_LOG=info cargo run -p cadview-server --release -- path/to/file.dwg
 
 # Or a folder of DWGs
-RUST_LOG=info cargo run -p cadview-server --release -- --dir ./drawings/
+RUST_LOG=info cargo run -p cadview-server --release -- ./drawings/
 ```
 
 Opens at http://localhost:8765. Drag-and-drop .dwg files onto the page.
 
 ## Architecture
 
-Three Rust crates (plus the `mtext` helper), one TypeScript + React frontend:
+A Rust workspace and one TypeScript + React frontend. All CAD logic is in
+`cadview-core`; the browser and the server are thin shells around it.
 
 | Crate | Role |
 |-------|------|
-| `cadview-core` | Document model, DWG parsing, `cad_call` dispatcher, Yrs CRDT sync. Compiles for wasm32 and native. Zero global state. |
-| `cadview-web` | WASM browser target: session registry, dual renderer (Vello + egui), wasm-bindgen exports. |
-| `cadview-server` | HTTP (axum) + WebTransport (wtransport). Document store, lazy loading, per-doc broadcast, server-side JS scripts on [codelib](https://github.com/backkem/codelib). |
+| `cadview-core` | Document model, DWG reading and writing, `cad_call` dispatcher, solid parts as feature trees, Yrs CRDT sync. Compiles for wasm32 and native. Links no solid kernel, GPU or network code. |
+| `cadview-render`, `cadview-render3d` | Draw what core decides: 2D display lists (Vello on the GPU, or a CPU rasterizer) and 3D scenes (working raster, path tracer). |
+| `cadview-solid`, `cadview-kernel-wasm` | The solid kernel behind core's `SolidKernel` trait, and the same kernel as a module the browser loads on demand. |
+| `cadview-web` | The browser shell: sessions, canvases, wasm-bindgen exports. |
+| `cadview-server` | The `codecad` binary: HTTP (axum) and WebTransport (wtransport), document store, server-side scripts on [codelib](https://github.com/backkem/codelib). |
+| `mtext`, `cadview-elmt` | Parsers for DWG MText and QElectroTech symbols. |
+| `solid-harness`, `solid-corpus` | Test tools for the solid kernel. Never shipped. |
+
+The server is a local tool: it listens on this machine only. Scripts it
+runs may read and write files as you can.
 
 See [docs/architecture.md](docs/architecture.md) for the full design and
 [AGENTS.md](AGENTS.md) for contributor/agent orientation.

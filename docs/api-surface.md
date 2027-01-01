@@ -39,6 +39,28 @@ cad.entities()  // returns entities from the electrical drawing
 cad.currentSession()  // "electrical.dwg"
 ```
 
+### Saving as DWG
+
+`cad.saveDwg(path)` writes the whole document, from a script and from the
+browser alike. Its `entities` is the number of entities written.
+
+`cad.saveDwg(path, { overlay: ["E_"] })` adds to an existing drawing
+instead: it writes the DWG the document was opened from (or last loaded
+from, with `cad.loadDwg`) as it is on disk, plus the document's entities on
+layers whose name starts with one of the given prefixes. Everything else in
+that DWG (layouts, dictionaries, other layers) stays untouched, so:
+
+- edits and deletions of what the source already holds are not in the
+  result: an entity on an overlay layer that was changed appears twice, as
+  it was and as it is now;
+- an entity the source already holds unchanged is not added again, and
+  `entities` counts the added ones only;
+- the reply also has `overlay` (the prefixes) and `source` (the DWG).
+
+It is an error when the document has no source DWG, when `overlay` is not a
+list of non-empty strings, when `path` is the source itself, and in a page
+without a server.
+
 ### Session API reference
 
 | Method | Description |
@@ -201,7 +223,11 @@ the CLI:
    is mm. The agent never sees mm.
 
 4. **IDs are stable strings.** Every entity gets a string ID on creation
-   that survives edits. The agent references entities by ID.
+   that survives edits. The agent references entities by ID. Treat it as
+   opaque: a script's ids are `e_1`, `e_2`, ..., but an entity drawn in a
+   browser page that syncs has a long number with the page's own tag in it
+   (see `docs/architecture.md`, "Peers and ids"). Ids are not reused after
+   an undo.
 
 5. **Snap by default.** Placed geometry snaps to a 50mm grid. Override
    per-call with `{ snap: false }` or `{ snap: 0.1 }` (10cm grid).
@@ -523,7 +549,7 @@ cutting list and a site plan alike. Nothing is named after a trade.
 | move, rotate, mirror, trimTo, extendTo, fillet and chamfer on the inputs | Edit in place: attributes stay. |
 | copy, array, offset, trim | The new entity gets the source's attributes. |
 | fillet arc, chamfer line | A new entity joining two: it gets the attributes both have with equal values. |
-| Block insert, `entities({expand: true})`, `children()` | Children carry definition, shape and insert attributes (see above) and a `child` index. |
+| Block insert, `entities({expand: true})`, `children()` | Children carry definition, shape and insert attributes (see above) and a `child` index: its place among everything the insert draws, nested blocks included. |
 | JSON | `cad.saveJson(path)` and `cad.loadJson(path)` keep everything (attributes, blocks, layers, linetypes, ids, ByLayer styles), numbers bit for bit. `cad.save(path)` stays a one-way export of the `entities()` view, now with `attrs`. |
 | DWG | Entity attributes, including those of shapes inside block definitions, are written as extended data under the registered application `CODECAD` and read back. The attributes of a block definition itself have no place in this export: `saveDwg` reports them in `attrs.droppedBlocks`, and entities with no DWG form in `attrs.droppedEntities`. JSON is the lossless format. |
 | PDF, PNG | Ignored. |
@@ -721,7 +747,7 @@ plane is world XY at z = 0.
 | Choice | Decision | Why |
 |---|---|---|
 | What a part is | A **definition** (`PartDef`: an id, a name and an ordered feature list in its own frame) placed by a **part** (a rigid placement and attributes). Features: extrude, revolve, sweep, loft, hole, boolean with a tool, fillet, chamfer. | Shape only. What the shape is for lives in the script. |
-| Ids | Parts take numbers from the document's one id counter, the one entities use, and print as `p_12`; definitions print as `d_3`; entities stay `e_7`. | One counter: a number is never both. Separate prefixes: a part id passed where an entity is expected fails instead of picking something else. |
+| Ids | Parts take numbers from the document's one id counter, the one entities use (with the same peer tag, see `docs/architecture.md`, "Peers and ids"), and print as `p_12`; definitions print as `d_3`; entities stay `e_7`. | One counter: a number is never both. Separate prefixes: a part id passed where an entity is expected fails instead of picking something else. |
 | Definitions and instances | `copy3d` places the same definition again, with no re-evaluation; parts differ in placement and attributes. A modifying call changes the part's **definition**, so every part that shares it changes too, like editing a block definition. `copy3d(p, { unique: true })` gives copies with definitions of their own. | Repeated parts (shelves, pins, legs) are one shape. Editing it once is the common case; a variant is asked for. |
 | Coordinates in modifying calls | World coordinates, moved into the part's own frame before they are stored. `frame: "local"` gives them in that frame directly. | A script cuts where it sees the part. Because definitions are shared, a cut through one copy appears at the same place on every copy (in each one's frame). |
 | A part as a tool | `cut(a, { part: b })` stores b's definition and b's placement relative to a at the time of the call. Moving b later does not move the cut; editing b's definition does change it. A definition used as a tool stays while any part uses it, directly or as a tool. A part can never reach itself through its tools. | The definition stays self-contained in its own frame, so instances keep sharing it. A live link to b's placement would give each instance a different cut. |
@@ -2403,7 +2429,7 @@ green=added), undo stack.
 ### Entity identity
 
 ```rust
-struct EntityId(u64);
+struct EntityId(u64);  // peer tag + counter, see cadview-core/src/ids.rs
 
 struct DrawEntity {
     id: EntityId,

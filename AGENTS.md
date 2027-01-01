@@ -95,19 +95,33 @@ message, is published.
 Cargo.toml                    # workspace
 crates/
     cadview-core/             # shared Rust library (wasm32 + native)
-      src/lib.rs              # Document model, DWG loading, cad_call dispatcher,
-                              #   bincode serialize/deserialize
+      src/lib.rs              # module list and the re-exported names
+      src/document.rs         # Document, layers, blocks, undo; document JSON
+      src/types.rs            # Shape, Color, FillEdge, linetypes, EntityId
+      src/ids.rs              # how entities, parts and definitions are numbered,
+                              #   so that peers never give out the same id
+      src/dispatch/           # cad_call: each topic module holds a table of its
+                              #   methods (name, args, description, function).
+                              #   A new method is a handler plus a row there
+      src/dispatch_3d.rs      # the same for solid parts: extrude, revolve, sweep,
+                              #   loft, cut, union, intersect, hole, fillet3d,
+                              #   chamfer3d, move3d, rotate3d, copy3d, mirror3d,
+                              #   remove3d, parts; helpers in dispatch_3d/
       src/sync.rs             # Yrs CRDT sync (SyncDoc): diffing, state vectors,
                               #   update encoding. Used by both web and server.
                               #   Parts: maps partdefs (d_<n>) and parts (p_<n>)
-      src/dispatch_3d.rs      # cad_call methods for solid parts: extrude, revolve,
-                              #   sweep, loft, cut, union, intersect, hole,
-                              #   fillet3d, chamfer3d, move3d, rotate3d, copy3d,
-                              #   mirror3d, remove3d, parts (rungs 3D1a, 3D1b)
+      src/dwg/                # DWG: read, read_hatch, write (save and overlay),
+                              #   boundary, color, xdata (attributes)
+      src/pdf.rs              # PDF export
       src/setquery3d.rs       # set queries between parts: overlapping3d,
                               #   pairsWithin3d, inside3d, distance3d (box broad
                               #   phase, the kernel on the exact solids)
       src/geo.rs              # geometry helpers (distance, lerp, polygon tests)
+      src/construct.rs        # intersections, fillet, chamfer, trim, tangents, arrays
+      src/annotate.rs         # aligned text and dimensions
+      src/region.rs, spline.rs, hatch.rs, tessellate.rs
+                              # polygon booleans, B-splines, hatch lines, and
+                              #   flattening for renderers
       src/attrs.rs            # free-form attributes on entities and block
                               #   definitions: stored and matched, never interpreted
       src/select.rs           # the one selector ({ids, layer, type, attrs, has,
@@ -119,7 +133,7 @@ crates/
                               #   expansion + BezPath cache), build_display_list:
                               #   every 2D drawing decision (culling, LOD, colour,
                               #   linetype, paint order) as a renderer-neutral list
-      src/scene3d.rs          # 3D twin of render.rs: Scene3d (meshes, placements,
+      src/scene3d/            # 3D twin of render.rs: Scene3d (meshes, placements,
                               #   materials, lighting, edges), Camera3d (orbit,
                               #   named views, fit, matrices), RenderMesh (normals
                               #   and sharp edges at a crease angle), build_frame
@@ -149,7 +163,7 @@ crates/
                               #   page), NotLoaded; a test reads eval.rs so every
                               #   trait method crosses
         wire.rs               #   kernel answers as serializable mirrors
-        scene.rs              #   parts -> Scene3d for cad.render (view, colours,
+        scene/                #   parts -> Scene3d for cad.render (view, colours,
                               #   chord, cutaway, explode, materials by attribute,
                               #   environment, exposure)
         types.rs              #   feature tree: PartDef, Feature, Profile2d (exact
@@ -170,9 +184,9 @@ crates/
         select.rs             #   EdgeSel -> exact 3D target curves (kernel-neutral)
         mesh.rs               #   TriMesh topology (closed, Euler counts), shared by
                               #   the arris adapter and the harness
-        corpus/               #   reference parts with closed-form volume + bbox,
-                              #   generic over SolidKernel (prismatic.rs: 3D0a;
-                              #   curved.rs: round, loft, revolve, sweep, 3D0b)
+    cadview-elmt/             # QElectroTech .elmt symbols as block definitions:
+                              #   one trade's format, so not in core. The server
+                              #   offers it to scripts (loadElmt, loadElmtDir)
     cadview-render/           # backends for the display list (no CAD logic)
       src/scene.rs            # display list -> vello::Scene (wasm32 + native)
       src/context.rs          # GpuContext: adapter, device, queue, vello::Renderer
@@ -204,6 +218,11 @@ crates/
     cadview-web/              # wasm-bindgen target (browser renderer)
       src/main.rs             # entry points, module wiring
       src/session.rs          # SessionRegistry, DocumentSession, SESSIONS
+      src/viewport.rs         # cad_call methods that change the view only
+                              #   (fitView, zoomTo, getView, setLayerVisible)
+      src/repaint.rs          # waking each renderer after a change
+      src/colours.rs          # the 3D view's colour look, per session
+      src/reply.rs            # the JSON the exports answer with
       src/exports.rs          # wasm-bindgen exports (session_*, cad_call, yrs_*,
                               #   start_renderer, export_*)
       src/egui_render.rs      # egui fallback renderer: draws core's display list,
@@ -223,22 +242,32 @@ crates/
                               #   demand (cadview-solid behind solid::remote);
                               #   link.sh keeps only its ck_* exports
     cadview-server/           # native Rust server
-      src/main.rs             # entry: HTTP (axum) + WebTransport (wtransport)
+      src/main.rs             # entry: server start, or a headless run
+      src/cli.rs              # the command line, a pure parse
       src/store.rs            # DocumentStore trait (SingleFileStore, FolderStore)
-      src/registry.rs         # DocumentRegistry: lazy-loading, per-doc SyncDoc + broadcast
-      src/assets.rs           # AssetProvider trait: embedded (rust-embed) or disk
-      src/http.rs             # static file serving, /api/documents, /api/run, auth
-      src/transport.rs        # WebTransport: stream classification, per-doc sync, RPC
+      src/registry.rs         # DocumentRegistry: lazy loading, per-document SyncDoc,
+                              #   broadcast and lock
+      src/assets.rs           # the frontend: embedded (rust-embed) or from disk
+      src/paths.rs            # keeping file access inside a folder
+      src/http.rs             # static files, /api/documents, /api/run, auth
+      src/transport.rs        # WebTransport endpoints and per-document sync streams
+      src/rpc.rs              # the browser's RPC calls
+      src/doc_io.rs           # save*, load*, render, bake3d: one implementation
+                              #   for scripts and RPC
+      src/reply.rs            # the JSON replies, errors included
       src/script.rs           # server-side JS execution (codelib): run_script,
                               #   exec_file, host.call bridge, nested exec
       src/render.rs           # cad.render handler (sandbox, WT RPC and --render);
                               #   with a view: parts in 3D via cadview-render3d
       src/solids.rs           # the arris evaluator (cadview-solid), one per process
       src/bake.rs             # cad.bake3d (sandbox, WT RPC) and GET /api/bake3d
-      src/sync.rs             # re-exports cadview_core::sync::SyncDoc
     cadview-solid/            # the shipped kernel adapter (wasm32 + native)
       src/arris.rs            # ArrisKernel (arris =0.11.1), the only file naming
                               #   arris; arris forward-look tests
+    mtext/                    # parser for DWG MTEXT formatting codes
+    solid-corpus/             # test data (publish = false): reference parts with
+                              #   closed-form volume and box, generic over
+                              #   SolidKernel (prismatic.rs, curved.rs)
     solid-harness/            # test tool (publish = false), docs/3d-test-harness.md;
                               #   no shipped crate may depend on it
       src/reference/          # certified reference meaning of each feature:
@@ -276,6 +305,9 @@ crates/
       cad-api.ts              # shared typed CAD API factory (source of truth)
       cad-api-sandbox.ts      # sandbox entry: wires __cadCall globals to buildCadApi
       cad.ts                  # browser client: imports cad-api.ts, adds sessions/WT/Yrs
+      sync.ts                 # WebTransport connection: a sync stream per session,
+                              #   reconnecting, waiting for the server's echo
+      framing.ts              # length-prefixed messages on a stream
       App.tsx                 # React root: tabs, viewports, layer panel, drag-drop
       TabBar.tsx              # tab strip with close buttons + "+" add
       DocumentPicker.tsx      # file list from /api/documents, folder grouping
@@ -359,7 +391,6 @@ just build-web   # Vite bundles TS/React + WASM into dist/
 just build-server # native server binary
 
 just build-packed      # single binary with frontend baked in
-just build-packed-full # same + examples/ baked in
 just clean-dist        # remove stale hashed WASM from dist/
 just build-kernel      # the solid kernel module (dist/kernel/); build-site runs it
 ```
@@ -370,7 +401,9 @@ the WASM filename, so `wasm-bindgen` alone won't update the browser.
 
 ```bash
 just run-floor   # start server with the ground floor DWG
-just test        # run all crate tests
+just test        # tests, without the 3D kernel suites
+just test-solids # the kernel adapter and the solid harness (release)
+just lint        # everything CI lints
 just dev         # Vite HMR for frontend dev (no server)
 ```
 
@@ -436,7 +469,7 @@ compiles it to native code (~25 s), cached on disk after that.
 RUST_LOG=info cargo run -p cadview-server -- "path/to/file.dwg"
 
 # Folder of DWGs
-RUST_LOG=info cargo run -p cadview-server -- --dir ./drawings/
+RUST_LOG=info cargo run -p cadview-server -- ./drawings/
 
 # No args = scan cwd
 RUST_LOG=info cargo run -p cadview-server
@@ -445,19 +478,19 @@ RUST_LOG=info cargo run -p cadview-server
 Opens http://localhost:8765. Tab bar for multiple documents.
 Drag-and-drop .dwg files onto the browser to open them.
 
-CLI flags: `--dist <path>` overrides dist asset source (load from
-disk instead of embedded). `--examples <path>` overrides examples
-source. These work regardless of compile-time feature flags.
+`--dist <path>` loads the frontend from disk instead of the binary, with
+or without the `embedded-dist` feature. `--help` lists all options.
+
+The server is for the machine it runs on: HTTP and WebTransport listen on
+the loopback addresses only.
 
 ### Packed binary (single-file deploy)
 
 ```bash
 just build-packed      # bake dist/ into the binary
-just build-packed-full # bake dist/ + examples/ into the binary
 ```
 
-Uses `rust-embed` behind feature flags `embedded-dist` and
-`embedded-examples`. The resulting binary needs no dist/ directory.
+Uses `rust-embed` behind the feature flag `embedded-dist`. The resulting binary needs no dist/ directory.
 `--dist <path>` still works to override at runtime.
 
 ### Releases
@@ -599,7 +632,7 @@ Scripts get `cad` on globalThis with the same API as the browser
 | `cad.use(name)` | Run the script `lib/<name>.js` (under the script dir) once per run and resolve to what it returns. `await` it |
 | `cad.save(path)` | Export the `entities()` view as JSON (one way) |
 | `cad.saveJson(path)` / `cad.loadJson(path)` | Save or load the whole document as lossless JSON (attributes, blocks, ids, styles) |
-| `cad.saveDwg(path)` | Save document as DWG. Entity attributes go into extended data; the result's `attrs` lists what DWG cannot hold |
+| `cad.saveDwg(path, { overlay })` | Save the whole document as DWG. With `overlay: ["E_"]`, a document opened from a DWG is instead written over that file: the original stays as it is, and only entities on layers with those prefixes are added or replaced. Entity attributes go into extended data; the result's `attrs` lists what DWG cannot hold |
 | `cad.savePdf(path, { colors, lineweights, skipLayers })` | Save a one-page PDF. `colors`: `"paper"` (default, readable on white), `"mono"`, `"screen"` (as stored). `lineweights: true` strokes entities at their own lineweight where one is set (default: uniform hairlines). `skipLayers`: layer names to leave out, on top of the layers the document hides (default: none) |
 | `cad.exec(path)` | Execute another .js file |
 | `cad.render(opts)` | Render the document to a PNG (GPU, else CPU); with a `view`, its solid parts in 3D (GPU) |
@@ -638,14 +671,14 @@ within what is left of the caller's time budget.
 
 - **Transport**: WebTransport (QUIC) via wtransport crate. Self-signed
   cert generated at startup, SHA-256 hash injected into served HTML.
-- **Auth**: bearer token injected into HTML, validated on HTTP API
-  and WebTransport streams.
+- **Auth**: the HTTP API checks a bearer token that is injected into the
+  HTML. WebTransport has no token; it listens on loopback only.
 - **CRDT**: Yrs (Rust port of Yjs). Entities stored as bincode blobs
   in a YMap keyed by entity ID. Lossless roundtrip.
 - **Stream classification**: each bidi stream starts with a first
   message. JSON with `method` field = RPC. JSON with
   `{type:"document",id}` = sync header (followed by binary SV).
-  Raw binary = legacy sync (falls back to default document).
+  Anything else closes the stream.
 - **Per-document**: each document has its own sync stream and broadcast
   channel. Multiple sync streams coexist on one WebTransport connection.
 - **Handshake**: client sends sync header + SV, server replies with
@@ -797,20 +830,25 @@ cargo run -p cadview-server --release -- --exec examples/3d/03-bookshelf.js
 
 ```bash
 cargo test -p cadview-core
+cargo test -p cadview-elmt
 cargo test -p cadview-render
 cargo test -p cadview-render3d
 cargo test -p cadview-web
 cargo test -p cadview-server
 cargo test -p cadview-solid            # the arris adapter
+cargo test -p solid-corpus             # the reference parts themselves
 cargo test -p solid-harness            # see "Solid harness" below
 ```
 
 cadview-render's and cadview-render3d's GPU tests print `SKIPPED` and
-pass when no GPU adapter is found.
+pass when no GPU adapter is found. Cargo hides that line for a passing
+test, so on a machine without a GPU run them with `-- --nocapture` and
+look for it: nearly all of cadview-render3d's tests are GPU tests. A
+software Vulkan driver (Mesa's lavapipe, or the SwiftShader that ships
+with Chromium, through `VK_ICD_FILENAMES`) runs them for real, slowly.
 
-cadview-core: 35+ tests (entity CRUD, cad_call dispatch, geometry).
-cadview-web: 12 tests (session registry isolation, create/destroy/use).
-cadview-server: 8 tests (store backends, registry, broadcast isolation).
+CI (`.github/workflows/ci.yml`) runs the lints, all of these tests and the
+web checks on every pull request and on main; a release waits for it.
 
 ### Solid harness (3D kernels)
 
@@ -879,7 +917,10 @@ cargo run -p solid-harness --release --example fuzz -- run --seed 101 --cases 30
 
 - **f64 plan space, f32 draw space**: geometry in f64 (kurbo), cast to
   f32 per-frame for GPU.
-- **EntityId on every entity**: stable u64 IDs for mutations and sync.
+- **EntityId on every entity**: stable u64 IDs for mutations and sync,
+  `(tag << 32) | counter`. The server, scripts and files use tag 0 (`e_1`,
+  `e_2`, ...); a browser page that syncs takes a random tag, so two peers
+  never give out the same id (`ids.rs`).
 - **Bincode serialization**: DrawEntity + Shape derive Serialize/
   Deserialize (kurbo serde feature). Stored as byte blobs in Yrs YMap.
 - **Coordinates in DWG units (mm)**.

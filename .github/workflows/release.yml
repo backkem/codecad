@@ -69,8 +69,10 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             ext: .exe
+          # Not ubuntu-latest: the binary needs at least the glibc of the
+          # system it is built on.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             ext: ""
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm

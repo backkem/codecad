@@ -47,6 +47,10 @@ pub mod trace;
 mod headless;
 #[cfg(not(target_arch = "wasm32"))]
 pub use headless::*;
+#[cfg(not(target_arch = "wasm32"))]
+mod sequence;
+#[cfg(not(target_arch = "wasm32"))]
+pub use sequence::Sequence;
 
 pub use cadview_core::scene3d::{Frame3d, Scene3d};
 pub use options::{Quality, RenderOptions3d};

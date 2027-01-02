@@ -6,6 +6,7 @@ import {
   NO_WEBGPU_3D,
   type View3dStats,
 } from "./cad";
+import { FilmBar } from "./FilmBar";
 
 interface Props {
   sessionId: string;
@@ -307,6 +308,7 @@ function View3d({ sessionId, baked }: { sessionId: string; baked: boolean }) {
           </span>
         </div>
       )}
+      <FilmBar canvasRef={canvasRef} keyRef={keyRef} />
       {stats && quality === "presentation" && !error && (
         <div className="view-status">
           {stats.samples} / {stats.target} spp

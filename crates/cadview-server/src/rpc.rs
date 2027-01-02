@@ -5,6 +5,7 @@
 //! what is locked while a call runs, and that changes reach every client.
 
 use crate::doc_io;
+use crate::jobs::jobs;
 use crate::registry::{
     lock_document, with_document_blocking, with_held_document_blocking, DocumentRegistry,
     DocumentSlot,
@@ -35,7 +36,8 @@ pub async fn handle(
     reply::text(match method {
         "save" | "saveDwg" | "saveJson" | "savePdf" => save(registry, key, method, args).await,
         "loadDwg" | "loadJson" => load(registry, key, method, args).await,
-        "render" | "bake3d" => draw(registry, key, method, args).await,
+        "render" | "bake3d" | "renderVideo" => draw(registry, key, method, args).await,
+        "jobs" | "job" | "cancelJob" => jobs().call(method, args),
         "runScript" | "exec" => run(registry, key, method, args, sandbox).await,
         // `cad.use` in the browser: the same library text as in the sandbox,
         // read where inline scripts read files (the working directory).
@@ -120,11 +122,13 @@ async fn load(registry: &Registry, key: &str, method: &str, args: &Value) -> Res
     .await
 }
 
-/// `render` and `bake3d`: CPU- and GPU-heavy, so on a blocking thread.
+/// `render`, `bake3d` and the start of `renderVideo`: CPU- and GPU-heavy, so
+/// on a blocking thread.
 async fn draw(registry: &Registry, key: &str, method: &str, args: &Value) -> Result<Value, String> {
     let (args, base) = (args.to_string(), working_dir());
     let draw = match method {
         "bake3d" => doc_io::bake,
+        "renderVideo" => doc_io::render_video,
         _ => doc_io::render,
     };
     with_document_blocking(registry, key, false, move |doc| draw(doc, &args, &base)).await?

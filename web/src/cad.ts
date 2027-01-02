@@ -23,6 +23,7 @@ import init, {
   start_view3d,
   stop_renderer,
   view3d_command,
+  view3d_playback,
   view3d_stats,
 } from "cadview-wasm";
 import type {
@@ -44,6 +45,8 @@ import {
   startSync,
   stopSessionSync,
 } from "./sync";
+
+import { type FilmOptions, type Job, sampleFilm } from "./video-api";
 
 export type { CadApi, EntityJson, LayerInfo };
 
@@ -88,6 +91,15 @@ export interface View3dCommand {
   options?: RenderOptions;
   /** Show the remembered colour options (true) or plain grey (false). */
   colours?: boolean;
+  /** The sampled film to play, or null to close it (see `cad.view3d.play`). */
+  film?:
+    | (ReturnType<typeof sampleFilm> &
+        Pick<FilmOptions, "projection" | "lightsFollowCamera">)
+    | null;
+  play?: boolean;
+  /** Seconds. */
+  seek?: number;
+  loop?: boolean;
 }
 
 /** What `cad.view3d.stats(key)` reports. */
@@ -142,9 +154,32 @@ export interface View3dStats {
     target: [number, number, number];
     projection: string;
   } | null;
+  /** The film the view plays, if any. */
+  playback: Playback | null;
   /** The colour look: whether it shows, and whether there is any to show. */
   colours: { on: boolean; available: boolean };
   error: string | null;
+}
+
+/** Where the film of a 3D view stands. */
+export interface Playback {
+  /** Seconds. */
+  duration: number;
+  fps: number;
+  frames: number;
+  /** The frame on show, from 0, and the time in seconds. */
+  frame: number;
+  time: number;
+  playing: boolean;
+  loop: boolean;
+}
+
+/** Options for `cad.view3d.play`: the camera as `cad.renderVideo` takes it. */
+export interface PlayOptions extends Omit<FilmOptions, "blur"> {
+  /** Start again at the end. Default false. */
+  loop?: boolean;
+  /** Load it and stay at the first frame. Default false. */
+  paused?: boolean;
 }
 
 export interface DocumentInfo {
@@ -229,6 +264,25 @@ export async function hasWebGpu(): Promise<boolean> {
 export const NO_WEBGPU_3D =
   "The 3D view needs WebGPU, which this browser does not offer (try a current Chrome or Edge). The 2D view still works.";
 
+/** The running 3D views: key -> session, in the order they started. */
+const views3d = new Map<string, string>();
+
+/** The view a playback call means: `key`, or the current session's. */
+function playingView(key?: string): string {
+  if (key) return key;
+  const session = cad.currentSession();
+  const found = [...views3d].reverse().find(([, s]) => s === session);
+  if (!found) {
+    throw new Error(
+      `cad.view3d: no 3D view of '${session}' is open (switch its tab to 3D first)`,
+    );
+  }
+  return found[0];
+}
+
+/** Fired on a 3D view's canvas when its film starts, stops, jumps or goes. */
+export const PLAYBACK_EVENT = "playback";
+
 const view3d = {
   /** Show a session's parts on `canvas`. Returns a key for the calls below. */
   start(
@@ -238,11 +292,58 @@ const view3d = {
   ): string {
     const r = JSON.parse(start_view3d(canvas, sessionId, JSON.stringify(opts)));
     if (r.error) throw new Error(r.error);
+    views3d.set(r.key, sessionId);
     return r.key;
   },
   stop(key: string): void {
+    views3d.delete(key);
     stop_renderer(key);
   },
+
+  /**
+   * Play a film in a 3D view (`key`, or the current session's): the camera
+   * of `cad.renderVideo`, sampled the same way, in the view's working
+   * render. Without options, go on with the film that is loaded. Touching
+   * the view pauses it.
+   */
+  play(opts?: PlayOptions, key?: string): void {
+    const view = playingView(key);
+    if (!opts) {
+      view3d.command(view, { play: true });
+      return;
+    }
+    const { loop, paused, projection, lightsFollowCamera } = opts;
+    const { fps, samples, cameras } = sampleFilm(
+      { ...opts, blur: undefined } as FilmOptions,
+      "cad.view3d.play",
+    );
+    view3d.command(view, {
+      film: { fps, samples, cameras, projection, lightsFollowCamera },
+      loop: loop ?? false,
+      play: !paused,
+    });
+  },
+  pause(key?: string): void {
+    view3d.command(playingView(key), { play: false });
+  },
+  /** Go to a time in seconds, playing or paused. */
+  seek(seconds: number, key?: string): void {
+    view3d.command(playingView(key), { seek: seconds });
+  },
+  loop(on: boolean, key?: string): void {
+    view3d.command(playingView(key), { loop: on });
+  },
+  /** Close the film; the view gets the camera back it had before. */
+  closeFilm(key?: string): void {
+    view3d.command(playingView(key), { film: null });
+  },
+  /** Where the film stands; null without one. */
+  playback(key?: string): Playback | null {
+    const r = JSON.parse(view3d_playback(playingView(key)));
+    if (r.error) throw new Error(r.error);
+    return r.playback;
+  },
+
   command(key: string, cmd: View3dCommand): void {
     const r = JSON.parse(view3d_command(key, JSON.stringify(cmd)));
     if (r.error) throw new Error(r.error);
@@ -443,6 +544,27 @@ export const cad = {
       out: "render.png",
       ...opts,
     })) as RenderResult;
+  },
+
+  jobs: {
+    ...cadCore.jobs,
+    /**
+     * Wait for a job, e.g. `await cad.jobs.wait(await cad.renderVideo(...))`,
+     * with its progress on the way. Resolves when it is done or cancelled,
+     * and throws when it fails.
+     */
+    async wait(
+      job: string | { job: string },
+      onProgress: (job: Job) => void = () => {},
+    ): Promise<Job> {
+      for (;;) {
+        const now = await cadCore.jobs.status(job);
+        onProgress(now);
+        if (now.state === "failed") throw new Error(now.failure ?? "failed");
+        if (now.state !== "queued" && now.state !== "running") return now;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    },
   },
 
   // HTTP API

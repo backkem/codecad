@@ -188,7 +188,7 @@ fn lock<T>(slot: &'static Mutex<Option<T>>) -> std::sync::MutexGuard<'static, Op
 
 /// Run `f` on the shared device with its adapter name, turning a panic (a
 /// wgpu validation error) into an error.
-fn on_shared<R>(
+pub(crate) fn on_shared<R>(
     f: impl FnOnce(Gpu<'_>) -> Result<R, Render3dError>,
 ) -> Result<(R, String), Render3dError> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -209,7 +209,7 @@ fn on_shared<R>(
 }
 
 /// The path tracer's settings for `opts`.
-fn trace_settings(opts: &RenderOptions3d) -> TraceSettings {
+pub(crate) fn trace_settings(opts: &RenderOptions3d) -> TraceSettings {
     TraceSettings {
         spp: opts.spp,
         seed: opts.seed,

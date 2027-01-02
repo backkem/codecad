@@ -46,6 +46,8 @@ tool and the data.
   rules you write in script.
 - **Renders**: a fast working render and a path-traced presentation
   render, in the viewer and to PNG.
+- **Films**: a camera written as a function of time, exported as AV1 in
+  MP4 and played in the 3D view.
 - **Drawings from models**: exact projected views (`cad.project`) for
   shop drawings, and part lists from attributes.
 - **Prebaked scenes**: a model saved with `cad.bake3d` opens anywhere
@@ -114,6 +116,7 @@ A Rust workspace and one TypeScript + React frontend. All CAD logic is in
 |-------|------|
 | `cadview-core` | Document model, DWG reading and writing, `cad_call` dispatcher, solid parts as feature trees, Yrs CRDT sync. Compiles for wasm32 and native. Links no solid kernel, GPU or network code. |
 | `cadview-render`, `cadview-render3d` | Draw what core decides: 2D display lists (Vello on the GPU, or a CPU rasterizer) and 3D scenes (working raster, path tracer). |
+| `cadview-video` | Encodes frames as AV1 in MP4 for film exports. |
 | `cadview-solid`, `cadview-kernel-wasm` | The solid kernel behind core's `SolidKernel` trait, and the same kernel as a module the browser loads on demand. |
 | `cadview-web` | The browser shell: sessions, canvases, wasm-bindgen exports. |
 | `cadview-server` | The `codecad` binary: HTTP (axum) and WebTransport (wtransport), document store, server-side scripts on [codelib](https://github.com/backkem/codelib). |

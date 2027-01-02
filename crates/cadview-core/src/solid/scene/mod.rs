@@ -38,6 +38,7 @@ mod view;
 pub use cards::{cards_entry, CardsEntry, MAX_CARDS};
 pub use impostors::{impostor_jobs, with_impostor_cards, ImpostorJob, IMPOSTOR_PIXELS};
 pub use textures::{texture_names, Textures};
+pub use view::{camera_path, DEFAULT_FPS};
 
 use std::collections::HashMap;
 use std::sync::Arc;

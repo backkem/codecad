@@ -10,6 +10,7 @@
 //! single Yrs update that gets broadcast to connected browsers.
 
 use crate::doc_io;
+use crate::jobs::jobs;
 use crate::paths::resolve_inside;
 use crate::registry::DocumentRegistry;
 use crate::reply;
@@ -38,6 +39,12 @@ const EXEC_MARGIN: Duration = Duration::from_millis(250);
 
 /// Builds `globalThis.cad` from the bridge functions below.
 const CAD_API_SETUP: &str = include_str!("../../../cad-client/cad-api-setup.js");
+
+/// Script libraries that come with CodeCAD, by the name `cad.use` takes.
+const BUNDLED: &[(&str, &str)] = &[(
+    "flythrough",
+    include_str!("../../../cad-client/lib/flythrough.js"),
+)];
 
 /// The globals `cad-api-setup.js` expects, on top of codelib's `host.call`.
 ///
@@ -369,7 +376,8 @@ fn load_images(doc: &mut Document, root: &Path, args: &str) -> Result<(), String
 /// `cad.use(name)`: the text of the script `lib/<name>.js` under `root`,
 /// as the JSON `{id, code}`, or `{error}`. A name is a plain word (letters,
 /// digits, `-`, `_`), so it is never a path; the file is read under the
-/// same rule as `cad.readFile`.
+/// same rule as `cad.readFile`. Without such a file, a library of that name
+/// that comes with CodeCAD ([`BUNDLED`]).
 pub fn load_library(root: &Path, name: &str) -> Value {
     let plain = !name.is_empty()
         && name
@@ -381,8 +389,12 @@ pub fn load_library(root: &Path, name: &str) -> Value {
         ));
     }
     let id = format!("lib/{name}.js");
+    let own = BUNDLED.iter().find(|(n, _)| *n == name);
     match read_file(root, &id) {
         Ok(code) => json!({ "id": id, "code": code }),
+        Err(_) if own.is_some() && !root.join(&id).exists() => {
+            json!({ "id": id, "code": own.expect("checked").1 })
+        }
         Err(_) if !root.join(&id).exists() => {
             reply::error(format!("library \"{name}\" not found (no file {id})"))
         }
@@ -431,6 +443,11 @@ fn rpc_call(state: &mut RunState, method: &str, args: &str) -> Result<String, St
             load_images(doc, &state.read_base, args)?;
             doc_io::bake(doc, args, &state.write_base)?
         }
+        "renderVideo" => {
+            load_images(doc, &state.read_base, args)?;
+            doc_io::render_video(doc, args, &state.write_base)?
+        }
+        "jobs" | "job" | "cancelJob" => jobs().call(method, &parse_args(args)?)?,
         _ => return cadview_core::cad_call(doc, method, args),
     };
     Ok(reply.to_string())

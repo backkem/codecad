@@ -291,7 +291,8 @@ const { P, dim, text } = draft;
 A library is a script that ends with `return { ... }`: what it returns is
 what `cad.use` gives you. It runs once per run, may load other libraries
 with `cad.use`, and uses only the public `cad.*` API. A name is a plain
-word (`lib/<name>.js`), never a path. Errors name the library file and
+word (`lib/<name>.js`), never a path. `flythrough` (camera moves) comes
+with CodeCAD and needs no file. Errors name the library file and
 line (`lib/drafting.js:42:7`). Details: `docs/api-surface.md`, "Script
 libraries".
 
@@ -452,6 +453,30 @@ cad.render({ view: "iso", materials, cards: [grass], lods: [tree], out: "garden.
   copies of a few definitions: renders share one mesh per definition.
 - `adaptive: true` in a presentation render stops converged pixels early.
   It is off by default: it rarely beats taking fewer samples.
+
+### Films: a walk through the model
+
+```js
+const fly = await cad.use("flythrough");        // comes with CodeCAD
+// Points on the floor, or a curve drawn in the plan; speed in mm/s
+const walk = fly.along(route, { eyeHeight: 1650, lookAhead: 1200, speed: 800, fov: 60 });
+const camera = fly.join([walk, fly.hold(walk, 2)]);   // also orbit, between
+cad.renderVideo({ out: "tour.mp4", camera, fps: 30, size: [1280, 720], environment: "sky" })
+// -> a job: cad.jobs.status(job), cad.jobs.cancel(job)
+cad.view3d.play({ camera })                     // the same film in the browser's 3D view
+```
+
+- The camera is a function of seconds that returns `{ eye, target, fov }`.
+  It is sampled in the script, so check the walk before drawing it: the
+  eye's distance to walls and furniture at every frame, the turn per second
+  (`examples/3d/15-room-walk.js`).
+- Render single moments with `cad.render({ camera: camera(7.5), ... })` and
+  look at them before starting a long film. Start small (640x360).
+- The export is a job that outlives the script; `--exec` waits for it.
+- Keep a walk at 600 to 1000 mm a second and turns under 90 degrees a
+  second. A longer `lookAhead` turns earlier and more softly.
+- A dark interior needs the default `videoQuality` or more: below about 70
+  dim walls get blotchy.
 
 ### Viewport
 

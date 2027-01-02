@@ -1,7 +1,7 @@
 //! Pure geometry: intersections, tangents, projections, distances. Nothing
 //! here changes the document.
 
-use super::args::{line_val, ok, parse_args, parse_entity_id, pt, R};
+use super::args::{entity_id_val, line_val, ok, parse_args, parse_entity_id, pt, shape_of, R};
 use super::Method;
 use crate::construct;
 use crate::document::{Document, EntityJson};
@@ -76,6 +76,12 @@ pub(super) const METHODS: &[Method] = &[
         args: "{a, b}",
         desc: "Direction a->b in degrees",
         run: direction,
+    },
+    Method {
+        name: "pointsAlong",
+        args: "{id, at?: [distance], count?}",
+        desc: "A curve's length, and its points and directions at distances from its start (or count evenly spaced ones)",
+        run: points_along,
     },
     Method {
         name: "connectedTo",
@@ -233,6 +239,48 @@ fn direction(_doc: &mut Document, args: &str) -> R {
     let a: Args = parse_args(args)?;
     let d = geo::direction(pt(a.a), pt(a.b));
     Ok(json!(d).to_string())
+}
+
+/// Most points one call gives.
+const MAX_ALONG: usize = 100_000;
+
+fn points_along(doc: &mut Document, args: &str) -> R {
+    #[derive(Deserialize)]
+    struct A {
+        id: Value,
+        #[serde(default)]
+        at: Option<Vec<f64>>,
+        #[serde(default)]
+        count: Option<usize>,
+    }
+    let a: A = parse_args(args)?;
+    let id = entity_id_val(&a.id)?;
+    let curve = crate::along::Along::of(&shape_of(doc, id)?)
+        .map_err(|e| format!("pointsAlong: entity e_{}: {e}", id.0))?;
+    let length = curve.length();
+    let at = match (a.at, a.count) {
+        (Some(_), Some(_)) => return Err("pointsAlong: give at or count, not both".into()),
+        (at, None) => at.unwrap_or_default(),
+        (None, Some(n)) if n < 2 => return Err("pointsAlong: count is 2 or more".into()),
+        (None, Some(n)) => (0..n.min(MAX_ALONG + 1))
+            .map(|i| length * i as f64 / (n - 1) as f64)
+            .collect(),
+    };
+    if at.len() > MAX_ALONG {
+        return Err(format!("pointsAlong: at most {MAX_ALONG} points a call"));
+    }
+    let (points, directions): (Vec<_>, Vec<_>) = at
+        .iter()
+        .map(|s| curve.at(*s))
+        .map(|(p, d)| ([p.x, p.y], [d.x, d.y]))
+        .unzip();
+    ok(json!({
+        "length": length,
+        "closed": curve.closed,
+        "at": at,
+        "points": points,
+        "directions": directions,
+    }))
 }
 
 fn connected_to(doc: &mut Document, args: &str) -> R {

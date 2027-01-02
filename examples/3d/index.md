@@ -23,6 +23,7 @@ arcs through three points, and the closed forms the checks use),
 [`flange.js`](lib/flange.js) (the weld-neck flange of 01, placed again by
 07), [`bookshelf.js`](lib/bookshelf.js) and [`stool.js`](lib/stool.js) (the
 models of 03 and 08, placed again in the room of 09),
+[`room.js`](lib/room.js) (that room, walked through in 15),
 [`materials.js`](lib/materials.js) (named materials for presentation
 renders), [`playtower.js`](lib/playtower.js) (the play tower of 11, built once
 for both of its scripts), [`rules.js`](lib/rules.js) (rules for any model:
@@ -282,3 +283,17 @@ render; the presentation render follows.
 [JS source](14-garden-textures.js)
 
 ![Garden corner, path traced](14-garden-textures-render.png)
+
+## 15 - A walk through the room
+
+A film of the room of 09 ([`lib/room.js`](lib/room.js)): in from the hall,
+round the stool and up to the bookshelf. The path is nine points on the
+floor; the `flythrough` library that comes with CodeCAD makes a smooth walk
+of it. The script checks the camera of every frame before anything is
+drawn: 250 mm clear of walls and furniture, an even pace, no quick turns.
+The film (AV1 in MP4, 1280 x 720) goes to `target/3d-views/`; the picture
+is the view at 2.4 seconds.
+
+[JS source](15-room-walk.js)
+
+![A walk through the room](15-room-walk.png)

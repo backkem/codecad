@@ -50,22 +50,14 @@ pub fn render_to_file(doc: &Document, args: &str, base: &Path) -> Result<Value, 
     }))
 }
 
-/// The 3D branch of `cad.render`: the document's parts, shaded. Core builds
-/// the scene (`cadview_core::solid::scene`); `cadview-render3d` draws it on
-/// the process-wide GPU device.
+/// The 3D renderer's part of the options `a` (films take the same).
 #[cfg(feature = "gpu")]
-fn render_3d(
-    doc: &Document,
+pub fn options_3d(
     a: &Value,
-    opts: &RenderOptions,
-    out: &str,
-    base: &Path,
-    start: Instant,
-) -> Result<Value, String> {
+    size: [u32; 2],
+    pixel_ratio: f64,
+) -> Result<cadview_render3d::RenderOptions3d, String> {
     use cadview_render3d::{Quality, RenderOptions3d};
-    if opts.backend == cadview_render::Backend::Cpu {
-        return Err("render: 3D renders need the GPU (backend \"auto\" or \"gpu\")".into());
-    }
     let quality = match a.get("quality") {
         None | Some(Value::Null) => Quality::Working,
         Some(Value::String(q)) => q.parse::<Quality>().map_err(|e| format!("render: {e}"))?,
@@ -101,8 +93,8 @@ fn render_3d(
             .ok_or("render: adaptive is true, false or a target error in display levels (> 0)")?,
     };
     let opts3 = RenderOptions3d {
-        size: opts.size,
-        pixel_ratio: opts.pixel_ratio,
+        size,
+        pixel_ratio,
         background: None,
         quality,
         fit: true,
@@ -112,6 +104,27 @@ fn render_3d(
         adaptive,
     };
     opts3.validate().map_err(|e| format!("render: {e}"))?;
+    Ok(opts3)
+}
+
+/// The 3D branch of `cad.render`: the document's parts, shaded. Core builds
+/// the scene (`cadview_core::solid::scene`); `cadview-render3d` draws it on
+/// the process-wide GPU device.
+#[cfg(feature = "gpu")]
+fn render_3d(
+    doc: &Document,
+    a: &Value,
+    opts: &RenderOptions,
+    out: &str,
+    base: &Path,
+    start: Instant,
+) -> Result<Value, String> {
+    use cadview_render3d::{Quality, RenderOptions3d};
+    if opts.backend == cadview_render::Backend::Cpu {
+        return Err("render: 3D renders need the GPU (backend \"auto\" or \"gpu\")".into());
+    }
+    let opts3 = options_3d(a, opts.size, opts.pixel_ratio)?;
+    let (quality, denoise, adaptive) = (opts3.quality, opts3.denoise, opts3.adaptive);
     let scene_start = Instant::now();
     let built = cadview_core::solid::scene::parts_scene(doc, a, opts3.pixel_size())
         .map_err(|e| format!("render: {e}"))?;

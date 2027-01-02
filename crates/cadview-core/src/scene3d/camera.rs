@@ -220,6 +220,12 @@ impl Camera3d {
         self.right().cross(-self.back())
     }
 
+    /// An eye-frame vector (x right, y up, z toward the viewer) in the world
+    /// frame.
+    pub fn to_world(&self, d: Vec3) -> Vec3 {
+        self.right().scale(d.x) + self.up().scale(d.y) + self.back().scale(d.z)
+    }
+
     pub fn eye(&self) -> Point3 {
         self.target + self.back().scale(self.distance)
     }

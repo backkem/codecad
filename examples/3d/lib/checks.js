@@ -19,7 +19,8 @@
 // isometric one next to the picture, examples/3d/NN-name-render.png (the
 // site shows it), the others to target/3d-views/NN-name-VIEW-render.png.
 // `present` holds options for that render only (more materials, an
-// environment, exposure). globalThis.EXAMPLE_PRESENT = false skips these
+// environment, exposure); `present: false` makes the working render alone,
+// without the prebaked scene. globalThis.EXAMPLE_PRESENT = false skips these
 // renders; globalThis.EXAMPLE_PRESENT_SPP sets their samples.
 //
 // Files for the site, next to the picture, written with the renders: the
@@ -104,10 +105,10 @@ function start(name) {
       const r = await cad.render({ size: [960, 640], ...opts, out });
       renderMs += r.ms;
       files.push({ view: as, path: out, ms: r.ms, triangles: r.triangles });
-      if ((as === "iso" || present) && opts.mode !== "2d" && globalThis.EXAMPLE_PRESENT !== false) {
+      if ((as === "iso" || present) && present !== false && opts.mode !== "2d" && globalThis.EXAMPLE_PRESENT !== false) {
         await presentation(as, opts, present ?? {});
       }
-      if (as === "iso") await (opts.mode === "2d" ? drawing() : bake(opts, present ?? {}));
+      if (as === "iso" && present !== false) await (opts.mode === "2d" ? drawing() : bake(opts, present ?? {}));
     }
   }
 

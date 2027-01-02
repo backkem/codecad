@@ -143,6 +143,9 @@ back what it returned. It is the old
   host builds the path `lib/<name>.js` under the script's folder itself and
   reads it under the same rule as `cad.readFile`. A missing library fails
   with `cad.use: library "nope" not found (no file lib/nope.js)`.
+- **Libraries that come along.** Without such a file, `cad.use` looks among
+  the libraries built into the server (`cad-client/lib/`): `flythrough`,
+  camera moves for films.
 
 Things to know:
 
@@ -1258,6 +1261,123 @@ levels change what it sees. A working `cad.render` returns what it did in
 `lod`: `{items, hiddenByLevels, outside, small, coarser, trianglesFull,
 trianglesDrawn, savedOutside, savedSmall, savedLod}`.
 
+### Films: `cad.renderVideo`
+
+A film is the parts seen by a camera that moves. The camera is a function
+of time in seconds that returns what `cad.render` takes as `camera`
+(`{ eye, target, fov }`, or `height` and `up`):
+
+```js
+const fly = await cad.use("flythrough");       // comes with CodeCAD
+const walk = fly.along([[3600, 1000], [3600, 2400], [1300, 3900], [3000, 4700]],
+                       { eyeHeight: 1650, lookAhead: 800, ease: "inOut" });
+const job = await cad.renderVideo({
+  out: "tour.mp4", duration: 20, fps: 30, size: [1920, 1080],
+  environment: "sky", camera: t => walk(t),
+});
+// -> { ok, job: "job_1", kind: "video", state: "queued", done: 0, total: 600, ... }
+```
+
+| Option | Meaning |
+|--------|---------|
+| `camera` | A function `(t, shot) => camera`, or a list with one camera per frame. `shot` is `{duration, fps, frame, frames}`. |
+| `duration` | Seconds. Not needed for a list, or for a move that knows its own (`walk.duration`). |
+| `fps` | 1 to 120, default 30. |
+| `out` | The video, relative to the server's working directory (default `video.mp4`); `false` with `pngs` for pictures only. |
+| `pngs` | A folder for the frames as `00000.png`, `00001.png`, ... |
+| `size` | Pixels, both even, default `[1280, 720]`. |
+| `videoQuality` | 1 to 100, default 80. There is no bit rate: the file's size follows from the content. |
+| `blur` | Motion blur: `{ samples: 8, shutter: 0.5 }` averages that many renders in linear light over the time the shutter is open (a fraction of a frame). Off by default; it takes `samples` times as long. |
+| `lightsFollowCamera` | The light that a still ties to its camera (the "studio" key light, the working render's) stays in the world as it stands at the first frame. `true` lets it turn with the camera. |
+
+The rest are the 3D options of `cad.render` (`quality`, `materials`,
+`environment`, `lights`, `select`, `clip`, ...). `view`, `fit` and
+`pixelRatio` have no meaning here. `chord` is chosen without regard to the
+camera (at most 2 mm); give a finer one when a walk passes close to curves.
+
+**Time.** Frame `i` shows the camera at `i / fps` seconds and stays for
+`1 / fps`. A film has `duration * fps` frames (rounded) and the last one is
+at `duration - 1 / fps`, so a camera that ends where it began loops without
+showing that place twice. The function is called in the script, once per
+frame (and per blur sample, from `i / fps` onward while the shutter is
+open); only plain cameras are sent. At most 18 000 frames. A camera that is
+not a number, looks at its own eye, or is the wrong type is an error that
+names the time and frame, before anything is rendered.
+
+**The file** is AV1 in MP4, 8 bit, 4:2:0, with the index first, so it plays
+while it loads. A key frame every 2 seconds keeps seeking quick. Colours are
+converted with the BT.709 matrix in limited range and the file says so. The
+same film gives the same bytes on the same machine and GPU. A server built
+with the feature `video-asm` encodes five to nine times faster, into the same
+bytes.
+
+#### Jobs
+
+A film takes longer than a script may run, so `cad.renderVideo` takes a
+snapshot of the parts, starts a job and returns at once. Later changes to
+the document do not reach the film.
+
+| Call | Gives |
+|------|-------|
+| `cad.jobs.status(job)` | `{ job, kind, state, done, total, seconds, remaining, failure, result }`. `state`: `queued`, `running`, `done`, `failed`, `cancelled`. `job` is the id or the object `renderVideo` returned. |
+| `cad.jobs.list()` | All of them, the last 64 that ended included. |
+| `cad.jobs.cancel(job)` | Stop it. |
+| `cad.jobs.wait(job, onProgress?)` | Browser only: resolves when it ends, throws when it failed. |
+| `GET /api/jobs`, `GET /api/jobs/{id}`, `DELETE /api/jobs/{id}` | The same over HTTP (bearer token). |
+
+One job runs at a time; up to 8 wait. Files are written under a temporary
+name and get theirs when everything is done, so a cancelled or failed film
+leaves nothing behind and an older file stays as it was. A command-line run
+(`--exec film.js`) waits for its jobs, prints their progress and fails when
+one of them does; Ctrl+C cancels them first.
+
+#### Camera moves: the `flythrough` library
+
+`cad.use("flythrough")` needs no file: it comes with CodeCAD
+(`cad-client/lib/flythrough.js`). A `lib/flythrough.js` next to the script
+is used instead when there is one. Every move is a function of time, which
+stands still before its start and after its end:
+
+| Move | Options |
+|------|---------|
+| `along(route, opts)` | Walk a route at a steady pace by its length. `eyeHeight` (1650), `lookAhead` (1200 mm: how far ahead the gaze averages, so it turns into a corner before the corner), `lookAt` (a point, or a function of time), `ease` ("inOut"), `speed` (mm/s, instead of `duration`), `pitch`, `turn` (degrees), `fov` (50), `smooth: false` (straight between the points), `closed`. |
+| `orbit(target, opts)` | Round a point: `radius`, `height`, `from`, `sweep` (degrees). |
+| `hold(cameraOrMove, seconds, { at })` | Stand still, e.g. where a move ends. |
+| `between(a, b, { duration, ease })` | From one camera to another. |
+| `join(moves, { blend })` | One after the other: cuts, or a glide of `blend` seconds. |
+
+A route is a list of points `[x, y]` or `[x, y, z]` (the floor under the
+walker), joined by a centripetal Catmull-Rom curve, which makes no loops;
+or a curve drawn in the plan (an id or what `addPolyline` returned), which
+is followed exactly. Eases: `linear`, `in`, `out`, `inOut`, `ramp` (an even
+pace with a short start and stop), or a function. A move without a length of
+its own takes the film's; `cad.shot()` tells it while a film is sampled.
+
+`cad.pointsAlong(entity, { at: [0, 250, 1000] })` is the primitive under it:
+exact points and unit tangents at distances along a line, arc, circle,
+polyline (bulges included), ellipse or spline; `{ count: n }` spaces them
+evenly. Without options it gives `{ length, closed }`.
+
+#### Playing a film in the 3D view
+
+`cad.view3d.play` takes the same camera and samples it the same way, so the
+view at a time is the export's frame at that time:
+
+```js
+cad.view3d.play({ camera: walk, duration: 20, loop: true })   // the current session's 3D view
+cad.view3d.pause(); cad.view3d.seek(12.5); cad.view3d.play()  // go on from there
+cad.view3d.loop(false)
+cad.view3d.playback()     // { duration, fps, frames, frame, time, playing, loop } | null
+cad.view3d.closeFilm()    // the view gets its own camera back
+```
+
+Each takes a view's key as its last argument. `paused: true` loads without
+starting. While a film is loaded the view shows a bar with play, a time
+line, loop and close. Touching the view pauses; when nothing plays, no
+frames are drawn. Playing uses the working render and skips frames the
+machine cannot draw in time; paused in presentation mode, the view traces
+the frame it stands at.
+
 ### Prebaked scenes: `cad.bake3d`
 
 A server script writes what a viewer without a kernel needs: the parts,
@@ -1303,8 +1423,9 @@ The 3D view, for a page's own canvas (the app's 2D/3D switch uses it):
 | Method | Description |
 |--------|-------------|
 | `cad.view3d.start(canvas, sessionId, opts)` | Show a session's parts. `opts`: 3D `cad.render` options plus `quality` ("working" \| "presentation") and `spp`. Returns a key. WebGPU only. |
-| `cad.view3d.command(key, cmd)` | `{quality, view, projection, fit: true, orbit: [yaw, pitch], spp, traceScale: 1 \| 2, denoise, options, colours}`. `colours`: true shows the session's remembered colour options, false the plain grey look. |
+| `cad.view3d.command(key, cmd)` | `{quality, view, projection, fit: true, orbit: [yaw, pitch], spp, traceScale: 1 \| 2, denoise, options, colours, film, play, seek, loop}`. `colours`: true shows the session's remembered colour options, false the plain grey look. |
 | `cad.view3d.stats(key)` | Frames drawn, samples and target, timings, camera, errors. `waitMs`: from the start to the arrival of geometry (the server's bake, a script running on the document included); `firstFrameMs`: from the arrival of geometry to the first frame; `startToFrameMs`: both; `sceneMs`: the last scene build; `sceneToFrameMs`: from the last scene build's start to the frame showing it. |
+| `cad.view3d.play(opts?, key?)`, `pause`, `seek`, `loop`, `playback`, `closeFilm` | Play a film: see "Playing a film in the 3D view". |
 | `cad.view3d.stop(key)` | Stop it. |
 | `cad.view3d.devices()` | GPU devices the page created (one is expected). |
 | `cad.sessions.loadBake(id, bytes, adopt)` | Load a `.bake3d`; `adopt`: the session takes its parts. |

@@ -1,5 +1,9 @@
 # CodeCAD build recipes
 
+# The film encoder's assembly: the same files several times faster. It needs
+# nasm (2.15 or newer) on x86-64, so it is built in when that is there.
+video_asm := `case "$(uname -m)" in arm64|aarch64) has=1;; *) command -v nasm >/dev/null 2>&1 && has=1;; esac; [ -n "${has:-}" ] && echo "--features video-asm" || true`
+
 # Build everything: WASM + frontend + server
 build: build-wasm build-web build-server
 
@@ -18,11 +22,11 @@ build-sandbox-api:
 
 # Build server (rebuilds sandbox API first)
 build-server: build-sandbox-api
-    cargo build -p cadview-server --release
+    cargo build -p cadview-server --release {{video_asm}}
 
 # Build single packed binary (frontend + WASM baked in)
 build-packed: build-wasm build-web build-sandbox-api
-    cargo build -p cadview-server --release --features embedded-dist
+    cargo build -p cadview-server --release --features embedded-dist {{video_asm}}
 
 # Package an all-in-one release archive for the host platform.
 # Mirrors .github/workflows/release.yml; tag defaults to "dev".
@@ -35,7 +39,7 @@ package tag="dev": build-wasm clean-dist build-web build-sandbox-api build-packe
     dir="codecad-{{tag}}-${target}"
     rm -rf "release/$dir" && mkdir -p "release/$dir"
     cp "target/release/cadview-server${ext}" "release/$dir/codecad${ext}"
-    cp README.md LICENSE "release/$dir/"
+    cp README.md LICENSE THIRD-PARTY-NOTICES.md "release/$dir/"
     cd release
     if [[ "$target" == *windows* ]]; then
       rm -f "$dir.zip" && 7z a "$dir.zip" "$dir" >/dev/null && archive="$dir.zip"

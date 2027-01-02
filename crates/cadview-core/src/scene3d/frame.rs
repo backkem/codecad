@@ -285,9 +285,7 @@ pub fn build_frame_with<'a>(
     let to_world = |d: Vec3| {
         let w = match l.frame {
             LightFrame::World => d,
-            LightFrame::Camera => {
-                cam.right().scale(d.x) + cam.up().scale(d.y) + cam.back().scale(d.z)
-            }
+            LightFrame::Camera => cam.to_world(d),
         };
         w.normalized().unwrap_or(cam.back())
     };
@@ -306,11 +304,7 @@ pub fn build_frame_with<'a>(
         sun: env.sun.and_then(|s| {
             let d = match s.frame {
                 LightFrame::World => s.direction,
-                LightFrame::Camera => {
-                    cam.right().scale(s.direction.x)
-                        + cam.up().scale(s.direction.y)
-                        + cam.back().scale(s.direction.z)
-                }
+                LightFrame::Camera => cam.to_world(s.direction),
             }
             .normalized()?;
             if !(s.irradiance.is_finite() && s.irradiance > 0.0 && k > 0.0) {

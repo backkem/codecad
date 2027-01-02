@@ -1,0 +1,18 @@
+[package]
+name = "cadview-video"
+version = "0.1.0"
+edition.workspace = true
+description = "Frames to an AV1 video in an MP4 file: colour conversion, rav1e, and the few MP4 boxes one video track needs"
+license.workspace = true
+repository.workspace = true
+
+[features]
+# rav1e's assembly: several times faster. On x86-64 it needs nasm (2.15 or
+# newer) to build, on arm64 the C compiler. The output is the same bytes.
+asm = ["rav1e/asm"]
+
+[dependencies]
+rav1e = { version = "0.8.1", default-features = false, features = ["threading"] }
+
+[lints]
+workspace = true

@@ -65,6 +65,13 @@ jobs:
           cargo test --locked --workspace --no-fail-fast
           --exclude cadview-solid --exclude solid-harness
 
+      # The release builds the film encoder with its assembly.
+      - name: nasm
+        run: sudo apt-get update && sudo apt-get install -y nasm
+
+      - name: Film encoder with assembly
+        run: cargo test --locked -p cadview-video --features asm
+
   # The kernel adapter and its harness, optimised: the scoreboards and the
   # mutants take minutes in release and far longer in debug.
   test-solids:

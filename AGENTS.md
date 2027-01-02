@@ -117,6 +117,7 @@ crates/
                               #   pairsWithin3d, inside3d, distance3d (box broad
                               #   phase, the kernel on the exact solids)
       src/geo.rs              # geometry helpers (distance, lerp, polygon tests)
+      src/along.rs            # exact points and tangents at distances along a curve
       src/construct.rs        # intersections, fillet, chamfer, trim, tangents, arrays
       src/annotate.rs         # aligned text and dimensions
       src/region.rs, spline.rs, hatch.rs, tessellate.rs
@@ -141,7 +142,9 @@ crates/
                               #   presentation: physical Material + Pattern (wood
                               #   bands, brushed), Environment (dome + Sun), exposure,
                               #   Light (point, spot, string of bulbs; lumens, LUX)
-                              #   card_mesh / card_matrix (camera-facing cards)
+                              #   card_mesh / card_matrix (camera-facing cards);
+                              #   CameraPath (a film's cameras), hold_lights, and
+                              #   Player (play, pause, seek, loop on a clock)
       src/lod.rs              # levels of detail and culling for the working
                               #   render: MeshLods (vertex clustering or kernel
                               #   tessellation), pick_level, LodGroup (authored
@@ -207,6 +210,8 @@ crates/
       src/bvh.rs              #   binned-SAH BVH per mesh + one over instances
       src/options.rs          # RenderOptions3d: size, pixelRatio, background,
                               #   quality (working | presentation), spp, seed
+      src/sequence.rs         # many frames of one scene with one renderer; motion
+                              #   blur in linear light
       src/headless.rs         # render_rgba / render_png / render_radiance on
                               #   cadview-render's process-wide GPU device (native)
       examples/shapes.rs      # procedural meshes -> PNGs, timings, --fallback
@@ -215,6 +220,12 @@ crates/
                               #   3D view's reference)
       examples/profile.rs     # a .bake3d stage by stage: load, scene, frame,
                               #   raster and tracer shots, what instances share
+    cadview-video/            # RGBA frames -> AV1 in MP4 (rav1e, own MP4 boxes),
+                              #   native only, no CAD types
+      src/color.rs            # sRGB to BT.709 4:2:0, limited range
+      src/segments.rs         # 2 s segments on several encoders, bounded memory
+      src/av1.rs, mp4.rs      # encoder settings; the boxes, moov first
+      examples/measure.rs     # speed, size and error in dark gradients
     cadview-web/              # wasm-bindgen target (browser renderer)
       src/main.rs             # entry points, module wiring
       src/session.rs          # SessionRegistry, DocumentSession, SESSIONS
@@ -259,6 +270,9 @@ crates/
                               #   exec_file, host.call bridge, nested exec
       src/render.rs           # cad.render handler (sandbox, WT RPC and --render);
                               #   with a view: parts in 3D via cadview-render3d
+      src/video.rs            # cad.renderVideo: renders and encodes a film as a job
+      src/jobs.rs             # work that outlives its script: queue, progress,
+                              #   cancel (cad.jobs, /api/jobs)
       src/solids.rs           # the arris evaluator (cadview-solid), one per process
       src/bake.rs             # cad.bake3d (sandbox, WT RPC) and GET /api/bake3d
     cadview-solid/            # the shipped kernel adapter (wasm32 + native)
@@ -297,12 +311,15 @@ crates/
                               #   native and wasm timings (feature wasm-runner)
   cad-client/                 # build output for sandbox
     cad-api-setup.js          # Vite-built IIFE (from cad-api.ts), a codelib prelude
+    lib/                      # script libraries built into the server for cad.use
+      flythrough.js           #   camera moves for films
   web/                        # frontend (TypeScript + React + Vite)
     package.json              # pnpm project (react, vite, typescript)
     vite.config.ts            # builds to ../dist/, aliases cadview-wasm
     vite.sandbox.config.ts    # Vite lib mode: emits cad-api-setup.js for sandbox
     src/
       cad-api.ts              # shared typed CAD API factory (source of truth)
+      video-api.ts            # films: types, sampling the camera function
       cad-api-sandbox.ts      # sandbox entry: wires __cadCall globals to buildCadApi
       cad.ts                  # browser client: imports cad-api.ts, adds sessions/WT/Yrs
       sync.ts                 # WebTransport connection: a sync stream per session,
@@ -312,6 +329,7 @@ crates/
       TabBar.tsx              # tab strip with close buttons + "+" add
       DocumentPicker.tsx      # file list from /api/documents, folder grouping
       ViewportContainer.tsx   # per-session canvas; 2D/3D switch, 3D toolbar
+      FilmBar.tsx             # the 3D view's film: play, time line, loop
       kernel.ts               # loads the kernel module on demand (manifest,
                               #   wire version, content-hashed file)
       embed.ts                # <codecad-viewer src=.dwg | scene=.bake3d>
@@ -493,11 +511,21 @@ just build-packed      # bake dist/ into the binary
 Uses `rust-embed` behind the feature flag `embedded-dist`. The resulting binary needs no dist/ directory.
 `--dist <path>` still works to override at runtime.
 
+### Film encoder assembly
+
+The server feature `video-asm` builds the AV1 encoder with its assembly:
+a fifth to a ninth of the CPU time for the same bytes. On x86-64 it needs `nasm`
+(2.15 or newer), on arm64 only the C compiler. It is off by default so that
+the crates build without `nasm`; the `just` recipes turn it on when `nasm`
+is there, and the release workflow always does. In debug builds the encoder
+is compiled with optimisation (`Cargo.toml`, `profile.dev.package`).
+
 ### Releases
 
 `just package [tag]` builds the packed binary for the host platform and
 writes `release/codecad-<tag>-<target>.{tar.gz,zip}` plus a `.sha256`.
-The archive holds the binary named `codecad`, README.md and LICENSE.
+The archive holds the binary named `codecad`, README.md, LICENSE and
+THIRD-PARTY-NOTICES.md.
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which does the
 same thing for five targets (Windows x64, Linux x64/arm64, macOS
@@ -509,7 +537,7 @@ git tag v0.2.0 && git push origin v0.2.0
 
 One `assets` job builds dist/ once (it is not in git), then each
 platform job downloads it and compiles
-`cadview-server --features embedded-dist`. Examples are deliberately not
+`cadview-server --features embedded-dist,video-asm`. Examples are deliberately not
 embedded; they ship with the Pages site. `workflow_dispatch` runs the
 build without publishing, for testing workflow changes.
 
@@ -636,6 +664,7 @@ Scripts get `cad` on globalThis with the same API as the browser
 | `cad.savePdf(path, { colors, lineweights, skipLayers })` | Save a one-page PDF. `colors`: `"paper"` (default, readable on white), `"mono"`, `"screen"` (as stored). `lineweights: true` strokes entities at their own lineweight where one is set (default: uniform hairlines). `skipLayers`: layer names to leave out, on top of the layers the document hides (default: none) |
 | `cad.exec(path)` | Execute another .js file |
 | `cad.render(opts)` | Render the document to a PNG (GPU, else CPU); with a `view`, its solid parts in 3D (GPU) |
+| `cad.renderVideo(opts)`, `cad.jobs` | A film of the parts with a camera that is a function of time, as a job that outlives the script; `docs/api-surface.md`, "Films" |
 | `cad.extrude`, `cad.cut`, `cad.parts`, ... | Solid parts, evaluated on the server's kernel (arris); see `docs/api-surface.md`, "Solid parts" |
 | `console.log(...)` | Captured in response `stdout` field |
 
@@ -833,6 +862,7 @@ cargo test -p cadview-core
 cargo test -p cadview-elmt
 cargo test -p cadview-render
 cargo test -p cadview-render3d
+cargo test -p cadview-video
 cargo test -p cadview-web
 cargo test -p cadview-server
 cargo test -p cadview-solid            # the arris adapter

@@ -265,7 +265,7 @@ pub fn start_view3d(
 }
 
 /// Change a 3D view: `{quality, view, projection, fit, orbit: [dyaw,
-/// dpitch], spp, traceScale, options}`.
+/// dpitch], spp, traceScale, options, film, play, seek, loop}`.
 #[cfg(feature = "vello-renderer")]
 #[wasm_bindgen]
 pub fn view3d_command(key: &str, command_json: &str) -> String {
@@ -285,6 +285,17 @@ pub fn view3d_command(key: &str, command_json: &str) -> String {
 pub fn view3d_stats(key: &str) -> String {
     match crate::view3d::stats(key) {
         Ok(v) => v.to_string(),
+        Err(e) => reply::error(e),
+    }
+}
+
+/// Where a 3D view's film stands: `{playback: {duration, fps, frames, frame,
+/// time, playing, loop} | null}`.
+#[cfg(feature = "vello-renderer")]
+#[wasm_bindgen]
+pub fn view3d_playback(key: &str) -> String {
+    match crate::view3d::playback(key) {
+        Ok(v) => json!({ "playback": v }).to_string(),
         Err(e) => reply::error(e),
     }
 }

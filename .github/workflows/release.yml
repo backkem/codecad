@@ -100,6 +100,24 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      # The film encoder's assembly (video-asm): nasm on x86-64, nothing
+      # beyond the C compiler on arm64.
+      - name: nasm (Linux x64)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y nasm
+
+      - name: nasm (macOS x86_64)
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: brew install nasm
+
+      - name: nasm (Windows x64)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        run: |
+          choco install nasm -y --no-progress
+          # Its installer does not add itself to the path.
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+
       # embedded-dist bakes in the frontend + WASM renderer. Examples are
       # not bundled: they live on the Pages site.
       # cad-client/cad-api-setup.js is committed, so no pnpm step is needed.
@@ -108,7 +126,7 @@ jobs:
           cargo build --release --locked
           --target ${{ matrix.target }}
           -p cadview-server
-          --features embedded-dist
+          --features embedded-dist,video-asm
 
       - name: Package
         shell: bash
@@ -120,7 +138,7 @@ jobs:
           mkdir "$dir"
           cp "target/${{ matrix.target }}/release/cadview-server${{ matrix.ext }}" \
              "$dir/codecad${{ matrix.ext }}"
-          cp README.md LICENSE "$dir/"
+          cp README.md LICENSE THIRD-PARTY-NOTICES.md "$dir/"
           if [ "${{ runner.os }}" = "Windows" ]; then
             7z a "${dir}.zip" "$dir" >/dev/null
             archive="${dir}.zip"

@@ -11,6 +11,9 @@ mod bake;
 mod cli;
 mod doc_io;
 mod http;
+// Films are the only jobs, and they need the GPU.
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+mod jobs;
 mod paths;
 pub mod registry;
 mod render;
@@ -20,6 +23,8 @@ pub mod script;
 mod solids;
 pub mod store;
 mod transport;
+#[cfg(feature = "gpu")]
+mod video;
 
 use anyhow::{anyhow, bail, Context};
 use cadview_core::Document;
@@ -28,6 +33,7 @@ use registry::DocumentRegistry;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use store::{FolderStore, SingleFileStore};
 use tokio::sync::Mutex;
 
@@ -36,6 +42,7 @@ const HTTP_PORT: u16 = 8765;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
+    stop_jobs_on_exit();
     match cli::parse(std::env::args().skip(1)).map_err(|e| anyhow!(e))? {
         Command::Help => print!("{}", cli::USAGE),
         Command::Version => println!("codecad {}", env!("CARGO_PKG_VERSION")),
@@ -46,6 +53,39 @@ async fn main() -> anyhow::Result<()> {
         Command::Run(cli) => serve(&cli).await?,
     }
     Ok(())
+}
+
+/// Stop the jobs before the process when it is told to end (Ctrl+C, or a
+/// service manager's request), so that they remove their unfinished files.
+/// Runs beside everything else: the main task may be busy.
+fn stop_jobs_on_exit() {
+    tokio::spawn(async {
+        asked_to_stop().await;
+        let stop = || jobs::jobs().stop_all(STOP_PATIENCE);
+        let _ = tokio::task::spawn_blocking(stop).await;
+        #[cfg(feature = "gpu")]
+        video::remove_unfinished();
+        // What a shell reports for a program ended by Ctrl+C.
+        std::process::exit(130);
+    });
+}
+
+/// How long a job may take to clean up.
+const STOP_PATIENCE: Duration = Duration::from_secs(10);
+
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 // ── Server ──────────────────────────────────────────────────────────
@@ -168,7 +208,44 @@ async fn run_headless(cli: &Cli) -> anyhow::Result<()> {
         let result = render::render_to_file(&doc, &args.to_json(), &cwd).map_err(|e| anyhow!(e))?;
         println!("{result}");
     }
+    finish_jobs().await
+}
+
+/// Wait for the jobs the script started, with their progress on stderr, and
+/// print how each ended. A failed one fails the run.
+async fn finish_jobs() -> anyhow::Result<()> {
+    let ended = tokio::task::spawn_blocking(|| {
+        jobs::jobs().wait_all(|job| {
+            let left = match job["remaining"].as_f64() {
+                Some(s) => format!(", about {s:.0} s left"),
+                None => String::new(),
+            };
+            eprintln!(
+                "{}: {} of {}{left}",
+                text(job, "job"),
+                job["done"],
+                job["total"]
+            );
+        })
+    })
+    .await?;
+    if jobs::jobs().stopping() {
+        // `stop_jobs_on_exit` ends the process.
+        std::future::pending::<()>().await;
+    }
+    let mut failed = 0;
+    for job in ended {
+        println!("{job}");
+        failed += (job["state"] != "done" && job["state"] != "cancelled") as usize;
+    }
+    if failed > 0 {
+        bail!("{failed} job(s) failed");
+    }
     Ok(())
+}
+
+fn text<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or("")
 }
 
 /// Run a script file on the drawing at `path` (or an empty document) and

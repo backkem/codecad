@@ -19,11 +19,17 @@
 //! first sample takes longer than [`SLOW_SAMPLE_MS`]) it traces at half
 //! resolution, and it lowers the sample target so the image converges in
 //! about [`TRACE_BUDGET_MS`].
+//!
+//! A view can also play a film: a camera path sampled by the page, the same
+//! list of cameras `cad.renderVideo` renders (`scene3d::Player` in core).
+//! While it plays, the view comes back every animation frame and draws the
+//! working render when the next frame is due; paused, it is idle again.
+//! Touching the view pauses it.
 
 use crate::repaint;
 use crate::session::SESSIONS;
 use cadview_core::scene3d::{
-    build_frame_with, Camera3d, FrameStats, LodMemory, NamedView, Projection, Scene3d,
+    build_frame_with, Camera3d, FrameStats, LodMemory, NamedView, Player, Projection, Scene3d,
 };
 use cadview_core::Document;
 use cadview_render::context::{shared_local, SharedGpu};
@@ -159,8 +165,36 @@ struct View3d {
     /// The levels of detail of the frame before, for hysteresis; cleared
     /// with each new scene (its items are numbered anew).
     lod_memory: LodMemory,
+    film: Option<Film>,
+    /// What the page was last told about the film ([`PLAYBACK_EVENT`]).
+    told: Value,
     stats: Stats,
 }
+
+/// The film a view plays.
+struct Film {
+    player: Player,
+    /// The frame whose camera the view took last; none to take the one due
+    /// even if it is the same.
+    taken: Option<usize>,
+    /// Keep the lights that turn with the camera where the first frame has
+    /// them, as the export does.
+    hold_lights: bool,
+    /// The view's camera before the film, for when it is closed.
+    before: Option<Camera3d>,
+}
+
+impl Film {
+    /// The camera to go to at `now` (seconds), if that is another frame's.
+    fn due(&mut self, now: f64) -> Option<Camera3d> {
+        let frame = self.player.advance(now);
+        (self.taken.replace(frame) != Some(frame)).then(|| self.player.path().camera(frame))
+    }
+}
+
+/// Dispatched on the canvas when the film starts, stops, jumps, comes or
+/// goes (not for every frame of it); `view3d_playback` says what is the case.
+const PLAYBACK_EVENT: &str = "playback";
 
 struct TargetTex {
     _texture: wgpu::Texture,
@@ -299,6 +333,8 @@ pub fn start(canvas: HtmlCanvasElement, session_id: &str, key: &str, options: Va
             done: Arc::new(Mutex::new(Done::default())),
             last_input: f64::NEG_INFINITY,
             lod_memory: LodMemory::default(),
+            film: None,
+            told: Value::Null,
             stats: Stats {
                 started_at,
                 ..Default::default()
@@ -352,9 +388,18 @@ pub fn start(canvas: HtmlCanvasElement, session_id: &str, key: &str, options: Va
                 VIEWS.with(|m| m.borrow_mut().remove(&key));
                 return;
             }
-            let again = view.borrow_mut().tick();
+            let (again, news) = {
+                let mut v = view.borrow_mut();
+                (v.tick(), v.playback_news())
+            };
             if again {
                 sched();
+            }
+            if news {
+                // With the view released: a listener will ask it.
+                if let Ok(e) = web_sys::Event::new(PLAYBACK_EVENT) {
+                    let _ = canvas.dispatch_event(&e);
+                }
             }
         }));
         schedule();
@@ -432,6 +477,7 @@ impl View3d {
         self.stats.ticks += 1;
         let t0 = now_ms();
         let resized = self.fit_canvas();
+        let builds = self.stats.scene_builds;
         if let Err(e) = self.ensure_scene() {
             if self.stats.error.as_deref() != Some(e.as_str()) {
                 web_sys::console::warn_1(&format!("[CodeCAD] 3D view: {e}").into());
@@ -440,12 +486,24 @@ impl View3d {
             return false;
         }
         self.stats.error = None;
+        let (playing, moved) = match self.film.as_mut() {
+            Some(film) => {
+                let due = film.due(t0 / 1000.0);
+                self.camera = due.or(self.camera);
+                (film.player.playing(), due.is_some())
+            }
+            None => (false, false),
+        };
+        if playing && !moved && !resized && self.stats.scene_builds == builds {
+            // The frame on show stays until the next one is due.
+            return true;
+        }
         let moving = t0 - self.last_input < SETTLE_MS;
-        if self.quality == Quality::Working || moving || resized {
+        if self.quality == Quality::Working || moving || resized || playing {
             self.draw_raster(t0);
             // Keep ticking until the input has settled, so presentation
             // mode starts tracing once the camera is still.
-            return self.quality == Quality::Presentation;
+            return playing || self.quality == Quality::Presentation;
         }
         self.trace_step()
     }
@@ -537,6 +595,9 @@ impl View3d {
         self.denoise = opts.get("denoise").and_then(Value::as_bool).unwrap_or(true);
         let fit = built.fit;
         let mut scene = built.scene;
+        if let Some(film) = self.film.as_ref().filter(|f| f.hold_lights) {
+            scene.hold_lights(&film.player.path().camera(0));
+        }
         // The bake's chord, or the first build's, stays: a resize must not
         // re-tessellate.
         if opts.get("chord").is_none() {
@@ -848,6 +909,13 @@ impl View3d {
             let on = on.as_bool().ok_or("colours is true or false")?;
             with_colours(&self.session_id, |c| c.set_on(on));
         }
+        self.film_command(c)?;
+        if ["view", "projection", "orbit", "fit"]
+            .iter()
+            .any(|k| c.get(k).is_some())
+        {
+            self.interrupt();
+        }
         let aspect = self.config.width as f64 / self.config.height.max(1) as f64;
         if let Some(cam) = self.camera.as_mut() {
             if let Some(v) = c.get("view").and_then(Value::as_str) {
@@ -884,6 +952,91 @@ impl View3d {
             self.options_rev += 1;
         }
         Ok(())
+    }
+
+    /// `film`: what to play (`{cameras, fps, samples, projection,
+    /// lightsFollowCamera}`), or null to close it; `loop`, `seek` (seconds)
+    /// and `play` (true or false).
+    fn film_command(&mut self, c: &Value) -> Result<(), String> {
+        if let Some(f) = c.get("film") {
+            let before = match &self.film {
+                Some(f) => f.before,
+                None => self.camera,
+            };
+            self.film = if f.is_null() {
+                self.camera = before.or(self.camera);
+                None
+            } else {
+                Some(Film {
+                    player: Player::new(cadview_core::solid::scene::camera_path(f)?),
+                    taken: None,
+                    hold_lights: f.get("lightsFollowCamera") != Some(&json!(true)),
+                    before,
+                })
+            };
+            // The lights may stand elsewhere now.
+            self.options_rev += 1;
+        }
+        let keys = ["loop", "seek", "play"];
+        if !keys.iter().any(|k| c.get(k).is_some()) {
+            return Ok(());
+        }
+        let film = self.film.as_mut().ok_or("no film to play")?;
+        if let Some(l) = c.get("loop") {
+            film.player.looping = l.as_bool().ok_or("loop is true or false")?;
+        }
+        if let Some(t) = c.get("seek") {
+            film.player
+                .seek(t.as_f64().ok_or("seek is a time in seconds")?);
+            film.taken = None;
+        }
+        match c.get("play").map(Value::as_bool) {
+            None => {}
+            Some(Some(true)) => {
+                film.player.play();
+                film.taken = None;
+            }
+            Some(Some(false)) => film.player.pause(),
+            Some(None) => return Err("play is true or false".into()),
+        }
+        Ok(())
+    }
+
+    /// The user takes the camera: the film stops where it is.
+    fn interrupt(&mut self) {
+        if let Some(film) = self.film.as_mut() {
+            film.player.pause();
+        }
+    }
+
+    /// Where the film stands; null without one.
+    fn playback_json(&self) -> Value {
+        let Some(film) = &self.film else {
+            return Value::Null;
+        };
+        let p = &film.player;
+        json!({
+            "duration": p.path().duration(),
+            "fps": p.path().fps(),
+            "frames": p.path().frames(),
+            "frame": p.frame(),
+            "time": p.time(),
+            "playing": p.playing(),
+            "loop": p.looping,
+        })
+    }
+
+    /// Whether the page should look at [`Self::playback_json`] again: always
+    /// when something changed, but while it plays not for time passing.
+    fn playback_news(&mut self) -> bool {
+        let mut now = self.playback_json();
+        if now["playing"] == json!(true) {
+            now["time"] = Value::Null;
+            now["frame"] = Value::Null;
+        }
+        let news = now != self.told;
+        self.told = now;
+        news
     }
 
     fn stats_json(&self) -> Value {
@@ -938,6 +1091,7 @@ impl View3d {
                 "target": [c.target.x, c.target.y, c.target.z],
                 "projection": match c.projection { Projection::Orthographic => "orthographic", Projection::Perspective => "perspective" },
             })),
+            "playback": self.playback_json(),
             "colours": { "on": colours_on, "available": colours_available },
             "error": s.error,
         })
@@ -982,8 +1136,14 @@ fn attach_input(canvas: &HtmlCanvasElement, view: Rc<RefCell<View3d>>, schedule:
     {
         let drag = drag.clone();
         let canvas = canvas.clone();
+        let view = view.clone();
+        let schedule = schedule.clone();
         let cb =
             Closure::<dyn FnMut(web_sys::PointerEvent)>::new(move |e: web_sys::PointerEvent| {
+                if view.borrow().film.is_some() {
+                    view.borrow_mut().interrupt();
+                    schedule();
+                }
                 let mut d = drag.borrow_mut();
                 let (id, x, y) = (e.pointer_id(), e.offset_x() as f64, e.offset_y() as f64);
                 d.pointers.retain(|p| p.0 != id);
@@ -1108,6 +1268,7 @@ fn attach_input(canvas: &HtmlCanvasElement, view: Rc<RefCell<View3d>>, schedule:
             };
             let factor = (px.clamp(-300.0, 300.0) * 0.00095).exp();
             let mut v = view.borrow_mut();
+            v.interrupt();
             if let Some(cam) = v.camera.as_mut() {
                 cam.distance = (cam.distance * factor).max(1e-6);
             }
@@ -1132,7 +1293,12 @@ fn attach_input(canvas: &HtmlCanvasElement, view: Rc<RefCell<View3d>>, schedule:
 pub fn command(key: &str, c: &Value) -> Result<(), String> {
     let r = with_view(key, |v| {
         let r = v.command(c);
-        v.last_input = f64::NEG_INFINITY;
+        v.last_input = if c.get("seek").is_some() {
+            // Like a camera the user moves: trace once it stands still.
+            now_ms()
+        } else {
+            f64::NEG_INFINITY
+        };
         r
     })
     .ok_or_else(|| format!("no 3D view '{key}'"))?;
@@ -1143,6 +1309,12 @@ pub fn command(key: &str, c: &Value) -> Result<(), String> {
 
 pub fn stats(key: &str) -> Result<Value, String> {
     with_view(key, |v| v.stats_json()).ok_or_else(|| format!("no 3D view '{key}'"))
+}
+
+/// Where a view's film stands (null without one): cheap enough to ask every
+/// frame.
+pub fn playback(key: &str) -> Result<Value, String> {
+    with_view(key, |v| v.playback_json()).ok_or_else(|| format!("no 3D view '{key}'"))
 }
 
 /// A stopped view: free its GPU resources now (its frame callback, which

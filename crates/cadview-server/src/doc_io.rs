@@ -100,6 +100,18 @@ pub fn bake(doc: &mut Document, args: &str, base: &Path) -> Result<Value, String
     crate::bake::bake_to_file(doc, &args, base)
 }
 
+/// `cad.renderVideo`: start the job that films `doc` into files under
+/// `base`.
+#[cfg(feature = "gpu")]
+pub fn render_video(doc: &mut Document, args: &str, base: &Path) -> Result<Value, String> {
+    crate::video::start(doc, args, base, crate::jobs::jobs())
+}
+
+#[cfg(not(feature = "gpu"))]
+pub fn render_video(_doc: &mut Document, _args: &str, _base: &Path) -> Result<Value, String> {
+    Err("renderVideo: this server was built without the gpu feature; films need it".into())
+}
+
 /// `path` as given when absolute, else under `base`.
 pub fn under(base: &Path, path: &str) -> PathBuf {
     // `join` keeps an absolute `path` as it is.

@@ -635,6 +635,40 @@ body {
   pointer-events: none;
 }
 
+/* The time line of a 3D view's film, over the status line. */
+.film-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 34px;
+  transform: translateX(-50%);
+  z-index: 10;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: min(640px, calc(100% - 24px));
+}
+
+.film-bar input {
+  flex: 1;
+  min-width: 60px;
+  accent-color: var(--accent);
+}
+
+.film-bar .view-button.active {
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.film-time {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  color: var(--text);
+  background: rgba(14, 18, 26, 0.85);
+  padding: 3px 8px;
+  border-radius: 3px;
+  white-space: nowrap;
+}
+
 .view-message {
   position: absolute;
   inset: 0;

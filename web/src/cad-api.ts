@@ -7,6 +7,8 @@
 // The factory takes backend functions and returns the full typed cad object.
 // Backends may be sync (browser WASM, sandbox WIT) or async (browser RPC).
 
+import { type Job, shot, type VideoOptions, videoArgs } from "./video-api";
+
 export interface EntityJson {
   id: string;
   type: string;
@@ -1081,6 +1083,10 @@ function unavailableUse<T = Record<string, any>>(_name: string): Promise<T> {
   return Promise.reject(new Error("cad.use needs the CodeCAD server"));
 }
 
+const jobArgs = (job: string | { job: string }) => ({
+  job: typeof job === "string" ? job : job?.job,
+});
+
 export function buildCadApi({
   call: rawCall,
   rpc: rawRpc,
@@ -1564,6 +1570,25 @@ export function buildCadApi({
         ...(tolerance != null ? { tolerance } : {}),
       }) as EntityJson[],
 
+    /**
+     * Walk along a drawn curve (line, polyline with bulges, arc, circle,
+     * ellipse, spline): its length, and the points and unit directions at
+     * the distances `at` from its start, or at `count` evenly spaced ones.
+     * Closed curves go round; an open one stops at its ends. At a corner the
+     * direction is that of the piece after it.
+     */
+    pointsAlong: (
+      id: EntityRef,
+      opts: { at?: number[]; count?: number } = {},
+    ) =>
+      call("pointsAlong", { ...opts, id: ref(id) }) as {
+        length: number;
+        closed: boolean;
+        at: number[];
+        points: Point2[];
+        directions: Point2[];
+      },
+
     // Measurements
     distance: (a: Point2, b: Point2) => call("distance", { a, b }) as number,
     midpoint: (a: Point2, b: Point2) => call("midpoint", { a, b }) as Point2,
@@ -1993,6 +2018,27 @@ export function buildCadApi({
       rpc("exec", { path, ...opts }),
     runScript: (program: string, opts: Record<string, unknown> = {}) =>
       rpc("runScript", { program, ...opts }),
+
+    // ── Films (video-api.ts) ──────────────────────────────────────────
+    /**
+     * Render a film of the solid parts: `camera` as a function of time.
+     * Starts a job on the server, on the parts as they are now, and returns
+     * it; the script may end before the film is done. See `cad.jobs`.
+     */
+    renderVideo: (opts: VideoOptions) =>
+      rpc("renderVideo", videoArgs(opts)) as Job | Promise<Job>,
+    /** The film whose camera is being sampled right now, or null. */
+    shot,
+    /** What the server works on after the script has ended. */
+    jobs: {
+      /** The jobs of this server, oldest first. */
+      list: () => rpc("jobs") as { jobs: Job[] } | Promise<{ jobs: Job[] }>,
+      status: (job: string | { job: string }) =>
+        rpc("job", jobArgs(job)) as Job | Promise<Job>,
+      /** Stop a job. Its unfinished files are removed. */
+      cancel: (job: string | { job: string }) =>
+        rpc("cancelJob", jobArgs(job)) as Job | Promise<Job>,
+    },
 
     // ── File I/O ──────────────────────────────────────────────────────
     readFile: rawReadFile

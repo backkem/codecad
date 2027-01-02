@@ -774,3 +774,28 @@ fn dwg_roundtrip_of_new_entities() {
     );
     assert_eq!(count(&|s| matches!(s, Shape::LwPolyline { .. })), 1);
 }
+
+#[test]
+fn points_along_a_drawn_curve() {
+    let mut d = Document::new();
+    let line = call(&mut d, "addLine", json!({"start": [0, 0], "end": [30, 40]}));
+    let r = call(&mut d, "pointsAlong", json!({"id": line, "at": [0, 25]}));
+    assert_eq!(r["length"], 50.0);
+    assert_eq!(r["closed"], false);
+    assert_eq!(r["points"], json!([[0.0, 0.0], [15.0, 20.0]]));
+    assert_eq!(r["directions"], json!([[0.6, 0.8], [0.6, 0.8]]));
+    let r = call(&mut d, "pointsAlong", json!({"id": line["id"], "count": 3}));
+    assert_eq!(r["at"], json!([0.0, 25.0, 50.0]));
+    assert!(call(&mut d, "pointsAlong", json!({"id": line}))["points"] == json!([]));
+
+    let text = call(&mut d, "addText", json!({"text": "A", "at": [0, 0]}));
+    for (args, want) in [
+        (json!({"id": text["id"]}), "not a curve"),
+        (json!({"id": "e_99"}), "not found"),
+        (json!({"id": line["id"], "at": [1], "count": 2}), "not both"),
+        (json!({"id": line["id"], "count": 1}), "2 or more"),
+    ] {
+        let e = cad_call(&mut d, "pointsAlong", &args.to_string()).unwrap_err();
+        assert!(e.contains(want), "{args}: {e}");
+    }
+}

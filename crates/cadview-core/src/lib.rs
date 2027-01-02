@@ -13,6 +13,7 @@
 //!
 //! No global document state, and no knowledge of what a drawing is about.
 
+pub mod along;
 pub mod annotate;
 pub mod attrs;
 pub mod construct;

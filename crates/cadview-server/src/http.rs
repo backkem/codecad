@@ -26,6 +26,8 @@ pub fn router(state: Arc<HttpState>) -> Router {
         .route("/api/documents", get(documents_handler))
         .route("/api/run", post(run_handler))
         .route("/api/bake3d", get(bake3d_handler))
+        .route("/api/jobs", get(jobs_handler))
+        .route("/api/jobs/{id}", get(job_handler).delete(job_handler))
         .route("/", get(index_handler))
         .route("/{*path}", get(static_handler))
         .with_state(state)
@@ -144,6 +146,40 @@ async fn bake3d_handler(
                 .into_response()
         }
         Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e).into_response(),
+    }
+}
+
+/// `GET /api/jobs`: the server's jobs (`cad.jobs.list()`).
+async fn jobs_handler(
+    State(state): State<Arc<HttpState>>,
+    req: axum::http::Request<axum::body::Body>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_bearer(&state.token, &req) {
+        return resp.into_response();
+    }
+    job_reply("jobs", serde_json::Value::Null)
+}
+
+/// `GET /api/jobs/<id>`: one job. `DELETE`: cancel it.
+async fn job_handler(
+    State(state): State<Arc<HttpState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    req: axum::http::Request<axum::body::Body>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_bearer(&state.token, &req) {
+        return resp.into_response();
+    }
+    let method = match *req.method() {
+        axum::http::Method::DELETE => "cancelJob",
+        _ => "job",
+    };
+    job_reply(method, serde_json::json!({ "job": id }))
+}
+
+fn job_reply(method: &str, args: serde_json::Value) -> axum::response::Response {
+    match crate::jobs::jobs().call(method, &args) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(reply::error(e))).into_response(),
     }
 }
 

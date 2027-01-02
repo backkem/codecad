@@ -9,7 +9,11 @@ repository.workspace = true
 [features]
 default = ["gpu"]
 # GPU render backend for cad.render / --render. Without it, rendering is CPU-only.
-gpu = ["cadview-render/gpu", "dep:cadview-render3d"]
+# Films (cad.renderVideo) come with it.
+gpu = ["cadview-render/gpu", "dep:cadview-render3d", "dep:cadview-video"]
+# The video encoder's assembly: films encode several times faster. On x86-64
+# it needs nasm (2.15 or newer) to build. The files are the same without it.
+video-asm = ["cadview-video?/asm"]
 embedded-dist = ["dep:rust-embed"]
 
 [dependencies]
@@ -19,6 +23,8 @@ cadview-render = { workspace = true, features = ["cpu", "cpu-multithreading"] }
 cadview-solid.workspace = true
 # Shaded 3D renders of parts (cad.render with a view); needs the GPU.
 cadview-render3d = { workspace = true, optional = true }
+# The film encoder (AV1 in MP4); films are 3D renders, so they need the GPU.
+cadview-video = { workspace = true, optional = true }
 # QElectroTech symbols (cad.loadElmt): a trade's format, so not in core.
 cadview-elmt.workspace = true
 # Not on crates.io. Pinned, so that `cargo update` does not move it.

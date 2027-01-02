@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::LazyLock;
 
+mod films;
+
 /// One compiled engine for all tests (the first ever build is slow).
 pub(crate) static SANDBOX: LazyLock<ScriptSandbox> =
     LazyLock::new(|| build_sandbox().expect("the sandbox builds"));
@@ -1039,7 +1041,8 @@ fn renders_3d() -> bool {
 /// committed pictures: the test sets `EXAMPLE_RENDER_DIR` (and
 /// `EXAMPLE_RENDER = false` without a GPU) before the script's text.
 /// Presentation renders run at 16 samples (`EXAMPLE_PRESENT_SPP`): the
-/// path is exercised, the noise does not matter here.
+/// path is exercised, the noise does not matter here. Films are left out
+/// (`EXAMPLE_FILM = false`); `films.rs` tests them.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_3d_examples_run_and_check_themselves() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/3d");
@@ -1062,7 +1065,7 @@ async fn the_3d_examples_run_and_check_themselves() {
         let (dir, registry) = registry();
         let out = dir.path().join("renders");
         let prelude = format!(
-                "globalThis.EXAMPLE_RENDER_DIR = {}; globalThis.EXAMPLE_RENDER = {draw}; globalThis.EXAMPLE_PRESENT_SPP = 16;\n",
+                "globalThis.EXAMPLE_RENDER_DIR = {}; globalThis.EXAMPLE_RENDER = {draw}; globalThis.EXAMPLE_PRESENT_SPP = 16; globalThis.EXAMPLE_FILM = false;\n",
                 serde_json::to_string(&out.to_string_lossy()).unwrap()
             );
         let program = prelude + &std::fs::read_to_string(&path).unwrap();

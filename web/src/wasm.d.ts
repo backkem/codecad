@@ -33,6 +33,7 @@ declare module "cadview-wasm" {
     options_json: string,
   ): string;
   export function view3d_command(key: string, command_json: string): string;
+  export function view3d_playback(key: string): string;
   export function view3d_stats(key: string): string;
   /** A prebaked 3D scene; adopt: the session takes its parts. */
   export function session_load_bake(

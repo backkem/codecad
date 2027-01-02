@@ -14,6 +14,10 @@
 //! - CPU render (feature `cpu`, native).
 //! - [`render_png`] (native): options -> display list -> backend -> PNG.
 
+/// Image comparison as the eye sees it (ꟻLIP), for judging renders.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod flip;
+
 pub mod options;
 pub use options::{parse_size, Backend, Bounds, RenderOptions, MAX_EDGE};
 

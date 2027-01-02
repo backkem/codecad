@@ -15,5 +15,9 @@ wgpu.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster.workspace = true
 
+[dev-dependencies]
+# The bake example's --set.
+serde_json.workspace = true
+
 [lints]
 workspace = true

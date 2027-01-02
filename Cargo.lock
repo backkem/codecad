@@ -1043,6 +1043,7 @@ dependencies = [
  "cadview-core",
  "cadview-render",
  "pollster",
+ "serde_json",
  "wgpu",
 ]
 

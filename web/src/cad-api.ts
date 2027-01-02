@@ -362,11 +362,15 @@ export interface RenderOptions {
   chord?: number;
   /**
    * "working" (default): shaded raster with edges, milliseconds.
+   * "realtime": close to the presentation render's look from one raster
+   * pass: soft shadows, materials, and bounced light that is worked out
+   * once per scene, lamps (`lights`) and glowing parts included. Smooth
+   * metal and glass are only roughly right.
    * "presentation": path traced (global illumination, soft shadows,
    * materials), the same scene, camera and options; `spp` sets its quality.
    * It draws no edge lines or ambient occlusion (the light does that).
    */
-  quality?: "working" | "presentation";
+  quality?: "working" | "realtime" | "presentation";
   /**
    * Physical materials by attribute value, like `colorBy`: parts whose
    * attribute `attr` has a value in `map` get that material, others get

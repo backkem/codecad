@@ -3,6 +3,7 @@
 //! renderer uses; never a second one).
 
 use crate::raster::RasterRenderer;
+use crate::realtime::{RealtimeRenderer, RealtimeStats};
 use crate::trace::{PathTracer, TraceSettings, TraceStats};
 use crate::{
     Gpu, Progress, Quality, Render3dError, RenderOptions3d, Renderer3d, Target, TARGET_FORMAT,
@@ -45,6 +46,8 @@ pub struct Rendered3d {
     pub frame: FrameStats,
     /// For a presentation render: samples, passes and where the time went.
     pub trace: Option<TraceStats>,
+    /// For a realtime render: the light cache's size and what it cost.
+    pub realtime: Option<RealtimeStats>,
 }
 
 /// Most calls a progressive renderer gets before the image is taken as is.
@@ -166,6 +169,9 @@ pub fn prepare_scene(scene: &Scene3d, opts: &RenderOptions3d) -> Scene3d {
 
 /// Pipelines for the shared device, built on first use.
 static RASTER: Mutex<Option<RasterRenderer>> = Mutex::new(None);
+/// The realtime renderer on the shared device, built on first use; it keeps
+/// the last scene's cached light.
+static REALTIME: Mutex<Option<RealtimeRenderer>> = Mutex::new(None);
 /// The path tracer on the shared device, built on first use; it keeps its
 /// cache of mesh hierarchies between renders.
 static TRACER: Mutex<Option<PathTracer>> = Mutex::new(None);
@@ -236,16 +242,34 @@ pub fn render_rgba_all_stats(
     scene: &Scene3d,
     opts: &RenderOptions3d,
 ) -> Result<(RenderedRgba3d, Option<TraceStats>, FrameStats), Render3dError> {
+    render_all(scene, opts).map(|r| (r.image, r.trace, r.frame))
+}
+
+/// An image and every statistic about it.
+struct RenderedAll {
+    image: RenderedRgba3d,
+    trace: Option<TraceStats>,
+    realtime: Option<RealtimeStats>,
+    frame: FrameStats,
+}
+
+fn render_all(scene: &Scene3d, opts: &RenderOptions3d) -> Result<RenderedAll, Render3dError> {
     opts.validate()?;
     let (width, height) = opts.pixel_size();
     let scene = prepare_scene(scene, opts);
     let mut frame = build_frame(&scene, width, height);
     frame.pixel_ratio = opts.pixel_ratio;
-    let ((rgba, stats), adapter) = match opts.quality {
+    let ((rgba, trace, realtime), adapter) = match opts.quality {
         Quality::Working => on_shared(|gpu| {
             let mut guard = lock(&RASTER);
             let renderer = guard.get_or_insert_with(|| RasterRenderer::new(gpu.device));
-            render_frame_rgba(gpu, renderer, &frame).map(|px| (px, None))
+            render_frame_rgba(gpu, renderer, &frame).map(|px| (px, None, None))
+        })?,
+        Quality::Realtime => on_shared(|gpu| {
+            let mut guard = lock(&REALTIME);
+            let renderer = guard.get_or_insert_with(|| RealtimeRenderer::new(gpu));
+            let px = render_frame_rgba(gpu, renderer, &frame)?;
+            Ok((px, None, Some(renderer.stats())))
         })?,
         Quality::Presentation => on_shared(|gpu| {
             let mut guard = lock(&TRACER);
@@ -253,19 +277,20 @@ pub fn render_rgba_all_stats(
             tracer.set_settings(trace_settings(opts));
             tracer.reset();
             let px = render_frame_rgba(gpu, tracer, &frame)?;
-            Ok((px, Some(tracer.stats())))
+            Ok((px, Some(tracer.stats()), None))
         })?,
     };
-    Ok((
-        RenderedRgba3d {
+    Ok(RenderedAll {
+        image: RenderedRgba3d {
             rgba,
             width,
             height,
             adapter,
         },
-        stats,
-        frame.stats,
-    ))
+        trace,
+        realtime,
+        frame: frame.stats,
+    })
 }
 
 /// Linear radiance from a presentation render of `scene`.
@@ -316,6 +341,27 @@ pub fn render_radiance(
         height,
         stats,
     })
+}
+
+/// Linear radiance per pixel of the realtime render of `scene` (whatever
+/// `opts.quality` says), before exposure and tone curve, row-major from the
+/// top-left.
+pub fn render_realtime_radiance(
+    scene: &Scene3d,
+    opts: &RenderOptions3d,
+) -> Result<Vec<[f32; 3]>, Render3dError> {
+    opts.validate()?;
+    let (width, height) = opts.pixel_size();
+    let scene = prepare_scene(scene, opts);
+    let mut frame = build_frame(&scene, width, height);
+    frame.pixel_ratio = opts.pixel_ratio;
+    let (px, _) = on_shared(|gpu| {
+        let mut guard = lock(&REALTIME);
+        let renderer = guard.get_or_insert_with(|| RealtimeRenderer::new(gpu));
+        render_frame_rgba(gpu, renderer, &frame)?;
+        renderer.radiance(gpu)
+    })?;
+    Ok(px)
 }
 
 /// Background of a contact sheet between its tiles (sRGB).
@@ -463,7 +509,8 @@ fn caption_bar(label: &str, w: u32, h: u32) -> Result<cadview_render::RenderedRg
 /// Render `scene` to a PNG on the shared GPU device.
 pub fn render_png(scene: &Scene3d, opts: &RenderOptions3d) -> Result<Rendered3d, Render3dError> {
     let start = Instant::now();
-    let (r, trace, frame) = render_rgba_all_stats(scene, opts)?;
+    let all = render_all(scene, opts)?;
+    let r = all.image;
     let encode = Instant::now();
     let png = cadview_render::encode_png(&r.rgba, r.width, r.height).map_err(Render3dError::Gpu)?;
     Ok(Rendered3d {
@@ -473,7 +520,8 @@ pub fn render_png(scene: &Scene3d, opts: &RenderOptions3d) -> Result<Rendered3d,
         adapter: r.adapter,
         ms: start.elapsed().as_secs_f64() * 1000.0,
         png_ms: encode.elapsed().as_secs_f64() * 1000.0,
-        trace,
-        frame,
+        trace: all.trace,
+        realtime: all.realtime,
+        frame: all.frame,
     })
 }

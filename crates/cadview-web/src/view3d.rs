@@ -812,7 +812,10 @@ impl View3d {
 
     fn command(&mut self, c: &Value) -> Result<(), String> {
         if let Some(q) = c.get("quality").and_then(Value::as_str) {
-            self.quality = q.parse::<Quality>()?;
+            self.quality = match q.parse::<Quality>()? {
+                Quality::Realtime => return Err("the 3D view has no realtime quality yet".into()),
+                q => q,
+            };
         }
         if let Some(n) = c.get("spp") {
             match n.as_u64() {

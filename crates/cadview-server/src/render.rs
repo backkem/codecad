@@ -69,7 +69,9 @@ fn render_3d(
     let quality = match a.get("quality") {
         None | Some(Value::Null) => Quality::Working,
         Some(Value::String(q)) => q.parse::<Quality>().map_err(|e| format!("render: {e}"))?,
-        Some(_) => return Err("render: quality is \"working\" or \"presentation\"".into()),
+        Some(_) => {
+            return Err("render: quality is \"working\", \"realtime\" or \"presentation\"".into())
+        }
     };
     let count = |key: &str, default: u32| -> Result<u32, String> {
         match a.get(key) {
@@ -180,6 +182,15 @@ fn render_3d(
             "savedOutside": f.saved_outside,
             "savedSmall": f.saved_small,
             "savedLod": f.saved_lod,
+        });
+    }
+    if let Some(l) = rendered.realtime {
+        v["light"] = json!({
+            "cells": l.cells,
+            "nodes": l.nodes,
+            "sceneMs": r1(l.scene_ms),
+            "cellsMs": r1(l.cells_ms),
+            "raysMs": r1(l.links_ms),
         });
     }
     if let Some(t) = trace {

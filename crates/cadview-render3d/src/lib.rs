@@ -21,6 +21,11 @@
 //!   extensions), over a two-level bounding volume hierarchy built on the
 //!   CPU ([`bvh`]), lit by the core's environment and sun, with the core's
 //!   physical materials and patterns, deterministic for a seed.
+//! - [`realtime::RealtimeRenderer`] (wasm32 + native): the presentation
+//!   scene in one raster pass per frame, with the tracer's materials and
+//!   light: the sun through shadow maps across its disc, the dome in closed
+//!   form, sky visibility and bounced light cached on the surfaces
+//!   ([`light_cells`]) by rays traced once per scene.
 //! - [`options::RenderOptions3d`]: size, pixel ratio, background override,
 //!   quality level, samples and seed.
 //! - `render_rgba` / `render_png` (native): headless render on the
@@ -29,8 +34,12 @@
 //!   labelled grid.
 
 pub mod bvh;
+mod gpu_scene;
+mod lamps;
+pub mod light_cells;
 pub mod options;
 pub mod raster;
+pub mod realtime;
 pub mod texture;
 pub mod trace;
 

@@ -1055,6 +1055,18 @@ cad.render({
 // -> { ..., sceneMs, quality: "presentation", samples, denoised, trace: { passes, triangles, bvhMs, uploadMs, traceMs, pngMs, ... } }
 ```
 
+`quality: "realtime"` draws that scene, with the same options, materials
+and light, close to the presentation render's look but in one raster pass
+per frame: soft sun shadows, the dome's light, and bounced light that is
+worked out once per scene and kept on the surfaces (the first render of a
+scene costs more than the next). `spp`, `seed`, `denoise` and `adaptive`
+do nothing there, and neither do `portals`, which only steer the path
+tracer's samples. `lights` and glowing parts light the scene, through clear
+glass too. What it does not do yet: parts mirrored in smooth metal, and
+glass that bends or tints what is behind it, or shades the sun. The result has
+`light: { cells, nodes, sceneMs, cellsMs, raysMs }`; the times are 0 when
+the scene's light was already there.
+
 `materials` works like `colorBy`: the values of one attribute map to
 numbers (`color`, `metallic`, `roughness`, `transmission`, `ior`,
 `emission`, `clearcoat`, `clearcoatRoughness`, and a `pattern`: `bands`

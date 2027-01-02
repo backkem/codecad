@@ -25,7 +25,8 @@ use super::mesh::RenderMesh;
 use super::occlusion::{ao_kernel, AO_RADIUS_FRACTION, AO_SAMPLES};
 use super::pattern::{ground_pattern_frame, pattern_frame, PatternFrame};
 use super::scene::{
-    clip_planes_of, Background, ClipMode, Portal, Scene3d, GROUND_EXTENT, GROUND_FADE, MAX_PORTALS,
+    clip_planes_of, Background, ClipMode, Portal, Scene3d, SceneItem, GROUND_EXTENT, GROUND_FADE,
+    MAX_PORTALS,
 };
 use super::shade::{shade, tone_map, working_glow, LightFrame, Lighting};
 
@@ -57,6 +58,9 @@ pub struct FrameItem<'a> {
     /// Whether the working render draws this item. The presentation render
     /// traces every item of the frame.
     pub cull: Cull,
+    /// Only in [`Frame3d::at_rest`]: an item of a coarser authored level,
+    /// which some frames draw in place of the finest.
+    pub spare: bool,
 }
 
 /// The ground as a backend draws it: a square of side `2 half_size` about
@@ -183,6 +187,8 @@ pub struct Frame3d<'a> {
     pub items: Vec<FrameItem<'a>>,
     /// What levels of detail and culling did.
     pub stats: FrameStats,
+    /// What the frame was built from.
+    scene: &'a Scene3d,
 }
 
 /// Build the frame for `scene` at `width` x `height` pixels, with the
@@ -363,6 +369,7 @@ pub fn build_frame_with<'a>(
         textures: &scene.textures,
         items,
         stats,
+        scene,
     }
 }
 
@@ -523,19 +530,66 @@ fn frame_items<'a>(
             mesh: &it.mesh,
             model,
             material: it.material,
-            section_color: it.section.map_or_else(
-                || default_section_color(&it.material),
-                |c| c.map(srgb_to_linear),
-            ),
+            section_color: section_color(it),
             edges,
             pattern: pattern_frame(&it.material, &it.mesh, index),
             centre: it.mesh.bounds.map_or(Point3::ORIGIN, |b| box_center(&b)),
             index,
             draw,
             cull,
+            spare: false,
         });
     }
     (items, stats)
+}
+
+impl<'a> Frame3d<'a> {
+    /// The frame with every item of the scene, in the scene's order, whatever
+    /// the camera: all authored levels (the coarser ones marked
+    /// [`FrameItem::spare`]), camera-facing cards as they are placed, nothing
+    /// culled, no edges. For a backend that keeps light from frame to frame.
+    pub fn at_rest(&self) -> Frame3d<'a> {
+        let scene = self.scene;
+        let mut finest = vec![true; scene.items.len()];
+        for g in &scene.lod_groups {
+            for &i in g.levels.iter().skip(1).flat_map(|l| &l.0) {
+                if let Some(f) = finest.get_mut(i) {
+                    *f = g.levels[0].0.contains(&i);
+                }
+            }
+        }
+        let items = (scene.items.iter().enumerate())
+            .filter(|(_, it)| !it.mesh.triangles.is_empty())
+            .map(|(index, it)| FrameItem {
+                mesh: &it.mesh,
+                model: placement_matrix(&it.placement),
+                material: it.material,
+                section_color: section_color(it),
+                edges: Vec::new(),
+                pattern: pattern_frame(&it.material, &it.mesh, index),
+                centre: it.mesh.bounds.map_or(Point3::ORIGIN, |b| box_center(&b)),
+                index,
+                draw: &it.mesh,
+                cull: Cull::Drawn,
+                spare: !finest[index],
+            })
+            .collect();
+        Frame3d {
+            items,
+            clip_planes: self.clip_planes.clone(),
+            portals: self.portals.clone(),
+            lights: self.lights.clone(),
+            ..*self
+        }
+    }
+}
+
+/// Linear-light flat colour of an item's cut faces.
+fn section_color(it: &SceneItem) -> [f64; 3] {
+    it.section.map_or_else(
+        || default_section_color(&it.material),
+        |c| c.map(srgb_to_linear),
+    )
 }
 
 /// Sharp edges plus the smooth edges that are silhouettes for `eye`
@@ -832,5 +886,39 @@ mod tests {
             (c[0] - 0.25).abs() < 1e-12 && (c[1] - 0.5).abs() < 1e-12,
             "{c:?}"
         );
+    }
+
+    /// At rest a frame has every item, the same from every camera: authored
+    /// levels do not switch, cards do not turn and nothing is culled.
+    #[test]
+    fn a_frame_at_rest_does_not_depend_on_the_camera() {
+        let mut s = Scene3d::default();
+        let cube = cuboid(Point3::new(-1.0, -1.0, -1.0), Point3::new(1.0, 1.0, 1.0));
+        for _ in 0..4 {
+            s.add_mesh(&cube, Placement::IDENTITY, Material::default());
+        }
+        s.items[3].facing = Some(crate::scene3d::CardFacing::Camera);
+        s.lod_groups.push(crate::lod::LodGroup {
+            centre: Point3::ORIGIN,
+            levels: vec![
+                (vec![0], 10.0),
+                (vec![0, 1], 100.0),
+                (vec![2], f64::INFINITY),
+            ],
+        });
+        let of = |s: &Scene3d| -> Vec<(usize, Mat4, bool)> {
+            (build_frame(s, 64, 64).at_rest().items.iter())
+                .map(|i| (i.index, i.model, i.spare))
+                .collect()
+        };
+        s.camera.distance = 5.0;
+        let near = of(&s);
+        s.camera.distance = 5000.0;
+        s.camera.yaw += 1.0;
+        assert_eq!(near, of(&s));
+        let spare: Vec<bool> = near.iter().map(|i| i.2).collect();
+        assert_eq!(spare, [false, true, true, false]);
+        assert_eq!(near[3].1, placement_matrix(&Placement::IDENTITY));
+        assert_eq!(build_frame(&s, 64, 64).items.len(), 2);
     }
 }

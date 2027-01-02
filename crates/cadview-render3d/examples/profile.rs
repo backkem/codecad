@@ -8,6 +8,17 @@
 //! cargo run -p cadview-render3d --release --example profile -- scene.bake3d \
 //!     [--size 960x640] [--spp 4] [--shots 3] [--no-trace]
 //! ```
+//!
+//! `--orbit 120` instead times that many frames of an orbit, one after the
+//! other, each until the GPU is done with it: the working render, the
+//! realtime render, and the realtime render with a key light that stays
+//! with the camera or stays put. Shaders are compiled, and the realtime
+//! render's light is traced, before the timing starts:
+//!
+//! ```text
+//! cargo run -p cadview-render3d --release --example profile -- scene.bake3d \
+//!     --size 1920x1080 --orbit 120
+//! ```
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,8 +27,9 @@ use std::time::Instant;
 use cadview_core::scene3d::{build_frame, Frame3d, Projection, Scene3d};
 use cadview_core::solid::baked::Baked;
 use cadview_render3d::raster::RasterRenderer;
+use cadview_render3d::realtime::RealtimeRenderer;
 use cadview_render3d::trace::{PathTracer, TraceSettings};
-use cadview_render3d::{render_frame_rgba, Gpu, Renderer3d};
+use cadview_render3d::{render_frame_rgba, Gpu, Progress, Renderer3d, Target, TARGET_FORMAT};
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
@@ -27,15 +39,81 @@ fn mib(bytes: usize) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
+/// The frame times (ms) of `n` steps around the scene, each waited for; the
+/// key light turns along, or keeps the direction of the first frame.
+fn orbit(
+    gpu: Gpu<'_>,
+    renderer: &mut dyn Renderer3d,
+    scene: &Scene3d,
+    (w, h): (u32, u32),
+    n: u32,
+    fixed: bool,
+) -> Result<Vec<f64>, String> {
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("profile"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: TARGET_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let target = Target {
+        view: &view,
+        width: w,
+        height: h,
+    };
+    let first = build_frame(scene, w, h).environment;
+    let mut times = Vec::new();
+    // Two frames to warm up.
+    for k in 0..n + 2 {
+        let mut sc = scene.clone();
+        sc.camera.yaw += std::f64::consts::TAU * f64::from(k) / f64::from(n.max(1));
+        let t = Instant::now();
+        let mut frame = build_frame(&sc, w, h);
+        if fixed {
+            frame.environment = first;
+        }
+        while let Progress::Partial { .. } =
+            (renderer.render(gpu, &frame, target)).map_err(|e| e.to_string())?
+        {}
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| e.to_string())?;
+        if k >= 2 {
+            times.push(ms(t));
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    Ok(times)
+}
+
+fn report(name: &str, times: &[f64]) {
+    let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
+    println!(
+        "orbit {name:22} median {:8.2} ms, p95 {:8.2} ms, worst {:8.2} ms",
+        at(0.5),
+        at(0.95),
+        at(1.0)
+    );
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(path) = args.first() else {
         return Err(
-            "usage: profile <scene.bake3d> [--size WxH] [--spp n] [--shots n] [--no-trace] [--out dir]".into(),
+            "usage: profile <scene.bake3d> [--size WxH] [--spp n] [--shots n] [--no-trace] [--orbit n] [--out dir]".into(),
         );
     };
     let (mut size, mut spp, mut shots, mut trace) = ((960u32, 640u32), 4u32, 3u32, true);
     let mut out: Option<std::path::PathBuf> = None;
+    let mut steps = 0u32;
     let mut rest = args[1..].iter();
     while let Some(a) = rest.next() {
         let mut val = || rest.next().cloned().ok_or(format!("{a} needs a value"));
@@ -47,6 +125,7 @@ fn main() -> Result<(), String> {
             "--spp" => spp = val()?.parse().map_err(|e| format!("--spp: {e}"))?,
             "--shots" => shots = val()?.parse().map_err(|e| format!("--shots: {e}"))?,
             "--no-trace" => trace = false,
+            "--orbit" => steps = val()?.parse().map_err(|e| format!("--orbit: {e}"))?,
             "--out" => out = Some(val()?.into()),
             other => return Err(format!("unknown option {other}")),
         }
@@ -80,6 +159,37 @@ fn main() -> Result<(), String> {
         scene = Some(built.scene);
     }
     let mut scene = scene.expect("built");
+
+    if steps > 0 {
+        scene.fit_camera(w as f64 / h as f64);
+        return cadview_render::gpu::with_shared(|r| -> Result<(), String> {
+            let ctx = r.context();
+            println!("adapter         {}", r.adapter());
+            let gpu = Gpu {
+                device: &ctx.device,
+                queue: &ctx.queue,
+            };
+            let mut raster = RasterRenderer::new(gpu.device);
+            let times = orbit(gpu, &mut raster, &scene, size, steps, false)?;
+            report("working", &times);
+            let t = Instant::now();
+            let mut realtime = RealtimeRenderer::new(gpu);
+            println!("realtime new    {:9.1} ms", ms(t));
+            for (name, fixed) in [("realtime", false), ("realtime, light fixed", true)] {
+                let times = orbit(gpu, &mut realtime, &scene, size, steps, fixed)?;
+                if !fixed {
+                    let s = realtime.stats();
+                    println!(
+                        "light           {} cells, {} nodes; once: scene {:.1} ms, cells {:.1} ms, \
+                         rays {:.1} ms",
+                        s.cells, s.nodes, s.scene_ms, s.cells_ms, s.links_ms
+                    );
+                }
+                report(name, &times);
+            }
+            Ok(())
+        })?;
+    }
 
     // The warm build's parts: id lookups, boxes and meshes (cache hits).
     let solids = doc.solids.get()?;

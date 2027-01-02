@@ -82,8 +82,7 @@ pub struct RasterRenderer {
     ao_layout: wgpu::BindGroupLayout,
     composite_layout: wgpu::BindGroupLayout,
     scratch: Option<Scratch>,
-    cache: HashMap<usize, CachedMesh>,
-    frame_no: u64,
+    cache: MeshBuffers,
     textures: Option<crate::texture::GpuTextures>,
 }
 
@@ -97,12 +96,12 @@ struct Scratch {
     ao: wgpu::TextureView,
 }
 
-struct CachedMesh {
+pub(crate) struct CachedMesh {
     /// Keeps the allocation (and so the key) alive.
     _mesh: Arc<RenderMesh>,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
-    index_count: u32,
+    pub vertices: wgpu::Buffer,
+    pub indices: wgpu::Buffer,
+    pub index_count: u32,
     last_used: u64,
 }
 
@@ -164,7 +163,13 @@ impl RasterRenderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("render3d_raster"),
             source: wgpu::ShaderSource::Wgsl(
-                format!("{}\n{}", crate::texture::WGSL, include_str!("raster.wgsl")).into(),
+                [
+                    crate::texture::WGSL,
+                    crate::gpu_scene::TONE_WGSL,
+                    include_str!("raster.wgsl"),
+                ]
+                .join("\n")
+                .into(),
             ),
         });
         let ao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -508,8 +513,7 @@ impl RasterRenderer {
             ao_layout,
             composite_layout,
             scratch: None,
-            cache: HashMap::new(),
-            frame_no: 0,
+            cache: MeshBuffers::default(),
             textures: None,
         }
     }
@@ -767,19 +771,30 @@ fn ao_block(frame: &Frame3d<'_>) -> Vec<u8> {
     a
 }
 
-impl RasterRenderer {
-    /// Make sure every mesh of `frame` has its buffers, mark it used, and
-    /// drop the ones unused for [`CACHE_FRAMES`] frames.
-    fn prepare_meshes(&mut self, device: &wgpu::Device, frame: &Frame3d<'_>) {
+/// Vertex and index buffers per shared mesh, kept while in use.
+#[derive(Default)]
+pub(crate) struct MeshBuffers {
+    meshes: HashMap<usize, CachedMesh>,
+    frame_no: u64,
+}
+
+impl MeshBuffers {
+    /// Make sure every one of `meshes` (none empty) has its buffers, mark it
+    /// used, and drop the ones unused for [`CACHE_FRAMES`] frames.
+    pub fn prepare<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        meshes: impl Iterator<Item = &'a Arc<RenderMesh>>,
+    ) {
         self.frame_no += 1;
         let now = self.frame_no;
-        for it in frame.items.iter().filter(|it| drawn(it)) {
-            let key = mesh_key(it.draw);
-            if let Some(c) = self.cache.get_mut(&key) {
+        for mesh in meshes {
+            let key = mesh_key(mesh);
+            if let Some(c) = self.meshes.get_mut(&key) {
                 c.last_used = now;
                 continue;
             }
-            let m: &RenderMesh = it.draw;
+            let m: &RenderMesh = mesh;
             let mut vertices = Vec::with_capacity(m.positions.len() * 24);
             for (pos, n) in m.positions.iter().zip(&m.normals) {
                 push_f32(
@@ -807,10 +822,10 @@ impl RasterRenderer {
                     usage,
                 })
             };
-            self.cache.insert(
+            self.meshes.insert(
                 key,
                 CachedMesh {
-                    _mesh: Arc::clone(it.draw),
+                    _mesh: Arc::clone(mesh),
                     vertices: buffer("render3d_vertices", &vertices, wgpu::BufferUsages::VERTEX),
                     indices: buffer("render3d_indices", &indices, wgpu::BufferUsages::INDEX),
                     index_count: (m.triangles.len() * 3) as u32,
@@ -818,7 +833,16 @@ impl RasterRenderer {
                 },
             );
         }
-        self.cache.retain(|_, c| c.last_used + CACHE_FRAMES > now);
+        self.meshes.retain(|_, c| c.last_used + CACHE_FRAMES > now);
+    }
+
+    /// The buffers of the mesh with this key, prepared for this frame.
+    pub fn get(&self, key: usize) -> &CachedMesh {
+        &self.meshes[&key]
+    }
+
+    pub fn len(&self) -> usize {
+        self.meshes.len()
     }
 }
 
@@ -846,7 +870,8 @@ impl Renderer3d for RasterRenderer {
             )));
         }
         let device = gpu.device;
-        self.prepare_meshes(device, frame);
+        let items = frame.items.iter().filter(|it| drawn(it));
+        self.cache.prepare(device, items.map(|it| it.draw));
         let packed = pack(frame);
         let textures = crate::texture::GpuTextures::ensure(
             &mut self.textures,
@@ -940,7 +965,7 @@ impl Renderer3d for RasterRenderer {
             });
             pass.set_bind_group(0, &bind, &[]);
             for (key, instances) in &packed.groups {
-                let c = &self.cache[key];
+                let c = self.cache.get(*key);
                 pass.set_vertex_buffer(0, c.vertices.slice(..));
                 pass.set_index_buffer(c.indices.slice(..), wgpu::IndexFormat::Uint32);
                 if clipping {

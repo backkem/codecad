@@ -6,13 +6,16 @@ use cadview_render::MAX_EDGE;
 /// Most samples per pixel a presentation render may ask for.
 pub const MAX_SPP: u32 = 1 << 16;
 
-/// Render quality. Both levels draw the same scene and camera.
+/// Render quality. Every level draws the same scene and camera.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Quality {
     /// Fast rasterized shading with edges, for checking a model while
     /// building it.
     #[default]
     Working,
+    /// The presentation look at interactive speed: rasterized, with cached
+    /// bounced light ([`crate::realtime::RealtimeRenderer`]).
+    Realtime,
     /// Path traced with materials and environment light, for showing the
     /// result ([`crate::trace::PathTracer`]).
     Presentation,
@@ -22,6 +25,7 @@ impl Quality {
     pub fn as_str(self) -> &'static str {
         match self {
             Quality::Working => "working",
+            Quality::Realtime => "realtime",
             Quality::Presentation => "presentation",
         }
     }
@@ -32,8 +36,11 @@ impl std::str::FromStr for Quality {
     fn from_str(s: &str) -> Result<Self, String> {
         match s {
             "working" => Ok(Quality::Working),
+            "realtime" => Ok(Quality::Realtime),
             "presentation" => Ok(Quality::Presentation),
-            other => Err(format!("unknown quality '{other}' (working|presentation)")),
+            other => Err(format!(
+                "unknown quality '{other}' (working|realtime|presentation)"
+            )),
         }
     }
 }
@@ -144,6 +151,7 @@ mod tests {
             ));
         }
         assert_eq!("presentation".parse::<Quality>(), Ok(Quality::Presentation));
+        assert_eq!("realtime".parse::<Quality>(), Ok(Quality::Realtime));
         assert!("final".parse::<Quality>().is_err());
     }
 }

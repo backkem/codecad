@@ -39,12 +39,14 @@ struct Pass {
 @group(1) @binding(6) var shadow_maps: texture_depth_2d_array;
 @group(1) @binding(7) var shadow_cmp: sampler_comparison;
 @group(1) @binding(8) var<uniform> open_sky: OpenSky;
-// What `gather` found for each node: the first nine rows of `result`.
+// What `gather` found for each node: the first nine rows of `result`, but
+// with the light of stray rays apart, in a tenth.
 @group(1) @binding(9) var<storage, read_write> gathered: array<vec4<u32>>;
 
 const SIDE: u32 = 16u;
 const RAYS: u32 = 256u;
 const LINK_HEAD: u32 = 260u;
+const GATHER_ROWS: u32 = 10u;
 
 fn link_words() -> u32 {
     return LINK_HEAD + lamp_count();
@@ -197,10 +199,15 @@ fn follow(o_in: vec3<f32>, d: vec3<f32>) -> u32 {
     return TO_BLACK;
 }
 
+// The node that stands for a point: the nearest, but where a wall stands on
+// a floor, not one under the wall, which knows nothing of the light beside it.
 fn nearest(a: Around) -> u32 {
     var b = 0u;
-    for (var k = 1u; k < 4u; k++) {
-        b = select(b, k, a.w[k] > a.w[b]);
+    var best = -1.0;
+    for (var k = 0u; k < 4u; k++) {
+        let w = select(a.w[k] + 2.0, a.w[k], node_buried(a.ids[k]));
+        b = select(b, k, w > best);
+        best = max(best, w);
     }
     return a.ids[b];
 }
@@ -551,6 +558,36 @@ fn bounce(@builtin(global_invocation_id) id: vec3<u32>) {
     state[3u * i + 1u - slot] = vec4<f32>(b, select(0.0, 1.0, weight > 0.3 * 32.0));
 }
 
+// The brightness each ray of the node at hand brings, -1 where it says
+// nothing.
+var<private> brightness: array<f32, 256>;
+
+// The share of a ray's light that the rays around it bear out: up to four
+// times their mean. A ray far brighter than those met something small, which
+// the nodes around this one meet or miss by chance. That light is real, so
+// it is not dropped but shared with them (`stray_light`).
+fn steady(ray: u32) -> f32 {
+    let at = vec2<i32>(i32(ray % SIDE), i32(ray / SIDE));
+    var sum = 0.0;
+    var count = 0.0;
+    for (var k = 0; k < 9; k++) {
+        let b = at + vec2<i32>(k % 3 - 1, k / 3 - 1);
+        if (k == 4 || any(b < vec2<i32>(0)) || any(b >= vec2<i32>(i32(SIDE)))) {
+            continue;
+        }
+        let v = brightness[b.y * i32(SIDE) + b.x];
+        if (v >= 0.0) {
+            sum += v;
+            count += 1.0;
+        }
+    }
+    let here = brightness[ray];
+    if (here <= 0.0 || count == 0.0) {
+        return 1.0;
+    }
+    return min(4.0 * sum / (count * here), 1.0);
+}
+
 @compute @workgroup_size(64)
 fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x + id.y * 65536u;
@@ -571,6 +608,12 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
     // How far neighbouring rays differ: what the sum may be off by.
     var spread = 0.0;
     var last = 0.0;
+    var stray = vec3<f32>(0.0);
+    for (var ray = 0u; ray < RAYS; ray++) {
+        let w = links[base + ray];
+        let l = along(w, ray_dir(ray, places, n), slot);
+        brightness[ray] = select(-1.0, lum(l.rgb + glow(w, LIGHTS)), l.w > 0.0);
+    }
     for (var ray = 0u; ray < RAYS; ray++) {
         let d = ray_dir(ray, places, n);
         let w = links[base + ray];
@@ -578,8 +621,10 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
         let c = dot(d, n);
         total += c;
         weight += c * l.w;
-        let part = (l.rgb + glow(w, LIGHTS)) * (c * l.w);
+        let all = (l.rgb + glow(w, LIGHTS)) * (c * l.w);
+        let part = all * steady(ray);
         e += part;
+        stray += all - part;
         if ((ray & 1u) == 1u) {
             spread += pow(lum(part) - last, 2.0);
         }
@@ -593,13 +638,15 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
     // Corrected so that a node in the open gets exactly the closed form.
     // A buried node stays dark: a stray ray must not stand for all.
     e *= PI / max(weight, 0.3 * total);
+    stray *= PI / max(weight, 0.3 * total);
     open *= PI / total;
     let k = select(vec3<f32>(1.0), open_irradiance(n) / max(open, vec3<f32>(1e-30)), open > vec3<f32>(1e-20));
     let valid = weight > 0.3 * total;
     let doubt = PI * sqrt(spread) / total;
-    gathered[RESULT_HEAD * i] = vec4<u32>(bitcast<vec3<u32>>(e * k), select(BURIED, bitcast<u32>(doubt), valid));
+    gathered[GATHER_ROWS * i] = vec4<u32>(bitcast<vec3<u32>>(e * k), select(BURIED, bitcast<u32>(doubt), valid));
+    gathered[GATHER_ROWS * i + 9u] = vec4<u32>(pack_rgb9e5(stray * k), 0u, 0u, 0u);
     for (var q = 0u; q < 8u; q++) {
-        gathered[RESULT_HEAD * i + 1u + q] = vec4<u32>(
+        gathered[GATHER_ROWS * i + 1u + q] = vec4<u32>(
             pack_rgb9e5(bins[4u * q] / 16.0),
             pack_rgb9e5(bins[4u * q + 1u] / 16.0),
             pack_rgb9e5(bins[4u * q + 2u] / 16.0),
@@ -629,29 +676,57 @@ struct Pair {
 };
 
 fn pair_of(i: u32, k: u32) -> Pair {
-    var p = Pair(cache[cache[10] + 8u * i + 2u * k], cache[cache[10] + 8u * i + 2u * k + 1u], 0.0);
-    if (p.a != 0xffffffffu && gathered[RESULT_HEAD * p.a].w != BURIED && gathered[RESULT_HEAD * p.b].w != BURIED) {
+    var p = Pair(cache[cache[10] + 16u * i + 2u * k], cache[cache[10] + 16u * i + 2u * k + 1u], 0.0);
+    if (p.a != 0xffffffffu && gathered[GATHER_ROWS * p.a].w != BURIED && gathered[GATHER_ROWS * p.b].w != BURIED) {
         let d = (node_at(p.a).pos - node_at(p.b).pos) / (2.0 * node_at(i).size);
         p.w = exp2(-dot(d, d));
     }
     return p;
 }
 
+// The stray light of node i and its kin (light_cells.rs, `find_kin`).
+fn stray_near(i: u32) -> vec3<f32> {
+    var sum = unpack_rgb9e5(gathered[GATHER_ROWS * i + 9u].x);
+    var count = 1.0;
+    for (var k = 0u; k < 8u; k++) {
+        let j = cache[cache[10] + 16u * i + 8u + k];
+        if (j != 0xffffffffu && gathered[GATHER_ROWS * j].w != BURIED) {
+            sum += unpack_rgb9e5(gathered[GATHER_ROWS * j + 9u].x);
+            count += 1.0;
+        }
+    }
+    return sum / count;
+}
+
+// The same spread over the kin's kin, so that no single node shows.
+fn stray_light(i: u32) -> vec3<f32> {
+    var sum = stray_near(i);
+    var count = 1.0;
+    for (var k = 0u; k < 8u; k++) {
+        let j = cache[cache[10] + 16u * i + 8u + k];
+        if (j != 0xffffffffu && gathered[GATHER_ROWS * j].w != BURIED) {
+            sum += stray_near(j);
+            count += 1.0;
+        }
+    }
+    return sum / count;
+}
+
 fn gathered_light(i: u32) -> vec3<f32> {
-    return bitcast<vec3<f32>>(gathered[RESULT_HEAD * i].rgb);
+    return bitcast<vec3<f32>>(gathered[GATHER_ROWS * i].rgb);
 }
 
 // The mean of the light at node i and around it, and of the square of its
 // doubt.
 fn mean_light(i: u32) -> vec4<f32> {
-    let doubt = bitcast<f32>(gathered[RESULT_HEAD * i].w);
+    let doubt = bitcast<f32>(gathered[GATHER_ROWS * i].w);
     var sum = vec4<f32>(gathered_light(i), doubt * doubt);
     var count = 1.0;
     for (var k = 0u; k < 4u; k++) {
         let p = pair_of(i, k);
         if (p.w > 0.0) {
-            let da = bitcast<f32>(gathered[RESULT_HEAD * p.a].w);
-            let db = bitcast<f32>(gathered[RESULT_HEAD * p.b].w);
+            let da = bitcast<f32>(gathered[GATHER_ROWS * p.a].w);
+            let db = bitcast<f32>(gathered[GATHER_ROWS * p.b].w);
             sum += p.w * vec4<f32>(gathered_light(p.a) + gathered_light(p.b), da * da + db * db);
             count += 2.0 * p.w;
         }
@@ -670,11 +745,11 @@ fn average(@builtin(global_invocation_id) id: vec3<u32>) {
     if (i >= cache[4]) {
         return;
     }
-    let valid = gathered[RESULT_HEAD * i].w != BURIED;
+    let valid = gathered[GATHER_ROWS * i].w != BURIED;
     var e = gathered_light(i);
     var parts: array<vec3<f32>, 32>;
     for (var q = 0u; q < 32u; q++) {
-        parts[q] = unpack_rgb9e5(gathered[RESULT_HEAD * i + 1u + q / 4u][q % 4u]);
+        parts[q] = unpack_rgb9e5(gathered[GATHER_ROWS * i + 1u + q / 4u][q % 4u]);
     }
     if (valid) {
         let mean = mean_light(i);
@@ -686,8 +761,8 @@ fn average(@builtin(global_invocation_id) id: vec3<u32>) {
                 again += p.w * (mean_light(p.a).rgb + mean_light(p.b).rgb);
                 count += 2.0 * p.w;
                 for (var q = 0u; q < 32u; q++) {
-                    parts[q] += p.w * (unpack_rgb9e5(gathered[RESULT_HEAD * p.a + 1u + q / 4u][q % 4u])
-                        + unpack_rgb9e5(gathered[RESULT_HEAD * p.b + 1u + q / 4u][q % 4u]));
+                    parts[q] += p.w * (unpack_rgb9e5(gathered[GATHER_ROWS * p.a + 1u + q / 4u][q % 4u])
+                        + unpack_rgb9e5(gathered[GATHER_ROWS * p.b + 1u + q / 4u][q % 4u]));
                 }
             }
         }
@@ -695,7 +770,7 @@ fn average(@builtin(global_invocation_id) id: vec3<u32>) {
             parts[q] /= count;
         }
         let noisy = smoothstep(0.1, 0.25, sqrt(mean.w) / max(lum(mean.rgb), 1e-20));
-        e = max(mean.rgb + (mean.rgb - again / count) * (1.0 - noisy), vec3<f32>(0.0));
+        e = max(mean.rgb + (mean.rgb - again / count) * (1.0 - noisy), vec3<f32>(0.0)) + stray_light(i);
     }
     let r = result_rows() * i;
     let sampled = unpack_rgb9e5(links[link_words() * i + RAYS + 3u]);

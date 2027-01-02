@@ -1448,7 +1448,7 @@ impl RealtimeRenderer {
                 nodes * 4 * (LINK_WORDS + lamps.units.len() as u64),
             ),
             state: empty("render3d_light_state", nodes * STATE_BYTES),
-            gathered: empty("render3d_light_gathered", nodes * RESULT_BYTES),
+            gathered: empty("render3d_light_gathered", nodes * (RESULT_BYTES + 16)),
             result: empty(
                 "render3d_light_result",
                 nodes * (RESULT_BYTES + 16 * lamps.units.len().div_ceil(4) as u64),

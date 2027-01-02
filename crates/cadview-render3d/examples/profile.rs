@@ -19,6 +19,9 @@
 //! cargo run -p cadview-render3d --release --example profile -- scene.bake3d \
 //!     --size 1920x1080 --orbit 120
 //! ```
+//!
+//! `--turn 120` does the same indoors: the camera stays where the scene has
+//! it and looks around once, so it never leaves the room.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -39,14 +42,21 @@ fn mib(bytes: usize) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
-/// The frame times (ms) of `n` steps around the scene, each waited for; the
-/// key light turns along, or keeps the direction of the first frame.
+/// The camera goes round its target, or looks around from where it is.
+#[derive(Clone, Copy, PartialEq)]
+enum Round {
+    Orbit,
+    Turn,
+}
+
+/// The frame times (ms) of `n` steps once round, each waited for; the key
+/// light turns along, or keeps the direction of the first frame.
 fn orbit(
     gpu: Gpu<'_>,
     renderer: &mut dyn Renderer3d,
     scene: &Scene3d,
     (w, h): (u32, u32),
-    n: u32,
+    (round, n): (Round, u32),
     fixed: bool,
 ) -> Result<Vec<f64>, String> {
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -75,6 +85,10 @@ fn orbit(
     for k in 0..n + 2 {
         let mut sc = scene.clone();
         sc.camera.yaw += std::f64::consts::TAU * f64::from(k) / f64::from(n.max(1));
+        if round == Round::Turn {
+            let moved = scene.camera.eye() - sc.camera.eye();
+            sc.camera.target = sc.camera.target + moved;
+        }
         let t = Instant::now();
         let mut frame = build_frame(&sc, w, h);
         if fixed {
@@ -97,7 +111,7 @@ fn orbit(
 fn report(name: &str, times: &[f64]) {
     let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
     println!(
-        "orbit {name:22} median {:8.2} ms, p95 {:8.2} ms, worst {:8.2} ms",
+        "{name:22} median {:8.2} ms, p95 {:8.2} ms, worst {:8.2} ms",
         at(0.5),
         at(0.95),
         at(1.0)
@@ -108,12 +122,12 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(path) = args.first() else {
         return Err(
-            "usage: profile <scene.bake3d> [--size WxH] [--spp n] [--shots n] [--no-trace] [--orbit n] [--out dir]".into(),
+            "usage: profile <scene.bake3d> [--size WxH] [--spp n] [--shots n] [--no-trace] [--orbit n | --turn n] [--out dir]".into(),
         );
     };
     let (mut size, mut spp, mut shots, mut trace) = ((960u32, 640u32), 4u32, 3u32, true);
     let mut out: Option<std::path::PathBuf> = None;
-    let mut steps = 0u32;
+    let (mut round, mut steps) = (Round::Orbit, 0u32);
     let mut rest = args[1..].iter();
     while let Some(a) = rest.next() {
         let mut val = || rest.next().cloned().ok_or(format!("{a} needs a value"));
@@ -125,7 +139,14 @@ fn main() -> Result<(), String> {
             "--spp" => spp = val()?.parse().map_err(|e| format!("--spp: {e}"))?,
             "--shots" => shots = val()?.parse().map_err(|e| format!("--shots: {e}"))?,
             "--no-trace" => trace = false,
-            "--orbit" => steps = val()?.parse().map_err(|e| format!("--orbit: {e}"))?,
+            "--orbit" | "--turn" => {
+                steps = val()?.parse().map_err(|e| format!("{a}: {e}"))?;
+                round = if a == "--turn" {
+                    Round::Turn
+                } else {
+                    Round::Orbit
+                };
+            }
             "--out" => out = Some(val()?.into()),
             other => return Err(format!("unknown option {other}")),
         }
@@ -161,7 +182,9 @@ fn main() -> Result<(), String> {
     let mut scene = scene.expect("built");
 
     if steps > 0 {
-        scene.fit_camera(w as f64 / h as f64);
+        if round == Round::Orbit {
+            scene.fit_camera(w as f64 / h as f64);
+        }
         return cadview_render::gpu::with_shared(|r| -> Result<(), String> {
             let ctx = r.context();
             println!("adapter         {}", r.adapter());
@@ -170,13 +193,13 @@ fn main() -> Result<(), String> {
                 queue: &ctx.queue,
             };
             let mut raster = RasterRenderer::new(gpu.device);
-            let times = orbit(gpu, &mut raster, &scene, size, steps, false)?;
+            let times = orbit(gpu, &mut raster, &scene, size, (round, steps), false)?;
             report("working", &times);
             let t = Instant::now();
             let mut realtime = RealtimeRenderer::new(gpu);
             println!("realtime new    {:9.1} ms", ms(t));
             for (name, fixed) in [("realtime", false), ("realtime, light fixed", true)] {
-                let times = orbit(gpu, &mut realtime, &scene, size, steps, fixed)?;
+                let times = orbit(gpu, &mut realtime, &scene, size, (round, steps), fixed)?;
                 if !fixed {
                     let s = realtime.stats();
                     println!(

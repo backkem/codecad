@@ -470,6 +470,10 @@ cad.view3d.play({ camera })                     // the same film in the browser'
   It is sampled in the script, so check the walk before drawing it: the
   eye's distance to walls and furniture at every frame, the turn per second
   (`examples/3d/15-room-walk.js`).
+- `quality: "realtime"` gives a film lamps, soft shadows and bounced light
+  for a fraction of `"presentation"`'s time: light is worked out once for
+  the whole walk (`examples/3d/16-evening-walk.js`, rooms lit by lamps).
+  Smooth metal, mirrors and glass are only roughly right.
 - Render single moments with `cad.render({ camera: camera(7.5), ... })` and
   look at them before starting a long film. Start small (640x360).
 - The export is a job that outlives the script; `--exec` waits for it.

@@ -50,12 +50,15 @@ pub const HEADER_WORDS: usize = 16;
 /// their nodes.
 const DEEPER: u32 = 3;
 const NODE_PINNED: u32 = 1;
+const NODE_BURIED: u32 = 2;
 /// Which of the nine sets of ray directions a node sends, in its flags.
 const NODE_RAYS: u32 = 8;
 /// The set through the middle of every stratum.
 const MIDDLE: u32 = 4;
 /// The most neighbours a node's light is averaged with.
 const NEIGHBOURS: usize = 8;
+/// How far off, in its own cells, a node shares what single rays met.
+const SHARE_REACH: f64 = 2.5;
 const ROW_SPLIT: u32 = 1;
 
 /// How finely to cover a scene.
@@ -90,6 +93,8 @@ pub struct LightNode {
     pub size: f32,
     /// It belongs to one cell at a contact.
     pub pinned: bool,
+    /// It lies under another part: no light reaches it.
+    pub buried: bool,
     /// Its set of ray directions, 0 to 8: neighbours send different ones.
     pub rays: u32,
 }
@@ -110,6 +115,9 @@ pub struct LightCells {
     /// Per node the ones around it that its light is averaged with, in
     /// opposite pairs, the rest `u32::MAX`.
     around: Vec<[u32; NEIGHBOURS]>,
+    /// Per node the ones in eight directions around it that it shares stray
+    /// bright rays with, the rest `u32::MAX`.
+    kin: Vec<[u32; NEIGHBOURS]>,
 }
 
 /// Which of the six directions a normal belongs to: 2 axis + (1 if it points
@@ -465,6 +473,14 @@ impl Builder<'_> {
         inside.map(|i| (best, i))
     }
 
+    /// Does node `n` of a cell of size `s` lie inside a part, or under one
+    /// that stands on its surface?
+    fn under(&self, n: &LightNode, s: f64) -> bool {
+        let d = n.normal.map(f64::from);
+        let o = std::array::from_fn(|k| f64::from(n.pos[k]) + 0.02 * s * d[k]);
+        self.first_hit(o, d, f64::INFINITY) == Some(true)
+    }
+
     /// Does something stand between two nodes of this cell that are both in
     /// the open?
     fn divided(&self, key: Key, level: u32, pieces: &[Piece]) -> bool {
@@ -478,10 +494,7 @@ impl Builder<'_> {
         let above = |n: &LightNode, up: f64| -> V3 {
             std::array::from_fn(|k| f64::from(n.pos[k]) + up * f64::from(n.normal[k]))
         };
-        let open = nodes.each_ref().map(|n| {
-            let d = n.normal.map(f64::from);
-            self.first_hit(above(n, 0.02 * s), d, f64::INFINITY) != Some(true)
-        });
+        let open = nodes.each_ref().map(|n| !self.under(n, s));
         (0..4).any(|i| {
             (0..i).any(|j| {
                 let (a, b) = (&nodes[i], &nodes[j]);
@@ -596,6 +609,7 @@ impl Builder<'_> {
                     node.pinned = true;
                 }
             }
+            node.buried = self.under(&node, s);
             row[4 + c] = self.add(node);
         }
         self.out.leaves += 1;
@@ -636,6 +650,7 @@ impl Builder<'_> {
             inst: t.inst,
             size: s as f32,
             pinned: false,
+            buried: false,
             rays: MIDDLE,
         }
     }
@@ -766,6 +781,78 @@ impl Builder<'_> {
             // Along a row of nodes the sets differ both ways.
             n.rays = (at(1) + at(2)) % 3 + 3 * ((at(1) + 2 * at(2)) % 3);
         }
+    }
+
+    /// Who shares stray bright rays with whom (`light.wgsl`): unlike
+    /// [`Self::pair_up`], nodes of any cell size, one-sided at an edge, near
+    /// things or not, as long as nothing stands between. What such a ray
+    /// met is small and far off, so its light changes little over the way.
+    fn find_kin(&mut self) {
+        let nodes = &self.out.nodes;
+        let of = |n: &LightNode| (n.inst, side_of(n.normal.map(f64::from)));
+        let mut largest: HashMap<_, f64> = HashMap::new();
+        for n in nodes {
+            let s = largest.entry(of(n)).or_default();
+            *s = s.max(f64::from(n.size));
+        }
+        let bucket = |n: &LightNode| -> [i64; 3] {
+            let s = SHARE_REACH * largest[&of(n)];
+            n.pos.map(|v| (f64::from(v) / s).floor() as i64)
+        };
+        let mut buckets: HashMap<_, Vec<u32>> = HashMap::new();
+        for (i, n) in nodes.iter().enumerate() {
+            (buckets.entry((of(n), bucket(n))).or_default()).push(i as u32);
+        }
+        let mut close = vec![false; nodes.len()];
+        for i in &self.close {
+            close[*i as usize] = true;
+        }
+        let kin = (nodes.iter().enumerate())
+            .map(|(i, n)| {
+                let (at, axis) = (bucket(n), (of(n).1 / 2) as usize);
+                let (size, normal) = (f64::from(n.size), n.normal.map(f64::from));
+                // Per direction the nearest that is at least a cell away.
+                let mut best = [(f64::INFINITY, u32::MAX); NEIGHBOURS];
+                for k in 0..27 {
+                    let to = [at[0] + k % 3 - 1, at[1] + k / 3 % 3 - 1, at[2] + k / 9 - 1];
+                    for j in buckets.get(&(of(n), to)).into_iter().flatten() {
+                        let m = &nodes[*j as usize];
+                        let d: V3 =
+                            std::array::from_fn(|k| f64::from(m.pos[k]) - f64::from(n.pos[k]));
+                        let l = dot(d, d).sqrt() / size;
+                        if !(0.9..SHARE_REACH).contains(&l)
+                            || dot(m.normal.map(f64::from), normal) < 0.95
+                        {
+                            continue;
+                        }
+                        let a = d[(axis + 2) % 3].atan2(d[(axis + 1) % 3]);
+                        let q = (a / (0.25 * PI)).round().rem_euclid(8.0) as usize % NEIGHBOURS;
+                        if (l, *j) < best[q] {
+                            best[q] = (l, *j);
+                        }
+                    }
+                }
+                best.map(|(_, j)| {
+                    if j == u32::MAX {
+                        return j;
+                    }
+                    let m = &nodes[j as usize];
+                    let lift = 0.05 * size;
+                    let up = |n: &LightNode| -> V3 {
+                        std::array::from_fn(|k| f64::from(n.pos[k]) + lift * normal[k])
+                    };
+                    let (a, b) = (up(n), up(m));
+                    let open = !(close[i] || close[j as usize])
+                        || self.first_hit(a, sub(b, a), 1.0).is_none();
+                    if open {
+                        j
+                    } else {
+                        u32::MAX
+                    }
+                })
+            })
+            .collect();
+        self.out.kin = kin;
     }
 
     /// Keep `node`; neighbouring cells share the ones they meet in.
@@ -957,6 +1044,7 @@ impl LightCells {
             }
         }
         b.pair_up();
+        b.find_kin();
         let (mut out, rows) = (b.out, b.rows);
         out.finest = level - 1;
         let n = (2 * rows.len()).next_power_of_two().max(2);
@@ -996,15 +1084,18 @@ impl LightCells {
                 pack_normal(n.normal.map(f64::from)),
                 n.inst,
                 n.size.to_bits(),
-                n.rays << NODE_RAYS | if n.pinned { NODE_PINNED } else { 0 },
+                n.rays << NODE_RAYS
+                    | if n.pinned { NODE_PINNED } else { 0 }
+                    | if n.buried { NODE_BURIED } else { 0 },
                 0,
             ]);
         }
         for r in &self.table {
             w.extend(r);
         }
-        for r in &self.around {
+        for (r, kin) in self.around.iter().zip(&self.kin) {
             w.extend(r);
+            w.extend(kin);
         }
         w.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
@@ -1192,6 +1283,46 @@ mod tests {
             let b = cells.at([1.0, y, 300.0], [1.0, 0.0, 0.0], false).unwrap();
             assert!(a.iter().all(|(i, _)| b.iter().all(|(j, _)| i != j)));
         }
+    }
+
+    /// A wall on a floor that runs on beneath it: the floor's nodes under
+    /// the wall are known as buried and no others, and no node shares its
+    /// stray light with one on the other side.
+    #[test]
+    fn a_wall_buries_the_nodes_under_it_and_parts_the_others() {
+        let mut s = Scene3d::default();
+        let mut add = |lo: [f64; 3], hi: [f64; 3]| {
+            let p = |v: [f64; 3]| Point3::new(v[0], v[1], v[2]);
+            s.add_mesh(
+                &shapes::cuboid(p(lo), p(hi)),
+                Placement::IDENTITY,
+                Material::default(),
+            );
+        };
+        add([0.0, 0.0, -20.0], [4000.0, 3000.0, 0.0]);
+        add([1900.0, 0.0, 0.0], [2000.0, 3000.0, 2500.0]);
+        let cells = check(&s);
+        let on_floor = |n: &LightNode| n.inst == 0 && n.normal[2] > 0.5;
+        let (mut buried, mut kin) = (0, 0);
+        for (n, row) in cells.nodes.iter().zip(&cells.kin) {
+            let x = n.pos[0];
+            if on_floor(n) && !(1899.0..1901.0).contains(&x) && !(1999.0..2001.0).contains(&x) {
+                let under = (1900.0..2000.0).contains(&x);
+                assert_eq!(n.buried, under, "{n:?}");
+                buried += usize::from(under);
+            }
+            if on_floor(n) && !n.buried {
+                for j in row.iter().filter(|j| **j != u32::MAX) {
+                    let m = &cells.nodes[*j as usize];
+                    assert!(
+                        m.buried || (m.pos[0] < 1950.0) == (x < 1950.0),
+                        "{n:?} {m:?}"
+                    );
+                    kin += 1;
+                }
+            }
+        }
+        assert!(buried > 10 && kin > 1000, "{buried} {kin}");
     }
 
     #[test]

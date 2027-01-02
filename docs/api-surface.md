@@ -1291,7 +1291,9 @@ const job = await cad.renderVideo({
 | `lightsFollowCamera` | The light that a still ties to its camera (the "studio" key light, the working render's) stays in the world as it stands at the first frame. `true` lets it turn with the camera. |
 
 The rest are the 3D options of `cad.render` (`quality`, `materials`,
-`environment`, `lights`, `select`, `clip`, ...). `view`, `fit` and
+`environment`, `lights`, `select`, `clip`, ...). `quality: "realtime"` is
+made for films: the first frame works out the scene's light, the others
+reuse it. `view`, `fit` and
 `pixelRatio` have no meaning here. `chord` is chosen without regard to the
 camera (at most 2 mm); give a finer one when a walk passes close to curves.
 

@@ -4,7 +4,7 @@
 >
 > Builds on the working raster (`cadview-render3d/src/raster.rs`), the path tracer and its bounding volume hierarchies (`trace.rs`, `trace.wgsl`, `bvh.rs`), and the core's scene description (`cadview-core/src/scene3d/`). Background: [3d-design.md](3d-design.md) §9 and §14, [LADDER-3D.md](LADDER-3D.md) 3D5a.
 >
-> **Status:** R0, R1 and R3a (lamps) are built and tested on a software GPU. 12 of the 13 examples with a reference reach the look target; the one that misses needs R3b (foliage cards). A furnished interior at night agrees with the path tracer in its light within about 3 %, by small, noisy references. No speed has been measured on real hardware. Lamps came before R2 because the main use is walking through furnished rooms lit by lamps. Next: R2. F0 to F2 are decided and built separately.
+> **Status:** R0, R1 and R3a (lamps) are built and tested on a software GPU. 12 of the 13 examples with a reference reach the look target; the one that misses needs R3b (foliage cards). A furnished interior at night agrees with the path tracer in its light within about 3 %, by small, noisy references. No speed has been measured on real hardware. Lamps came before R2 because the main use is walking through furnished rooms lit by lamps. Next: R2. Films (F0 to F2) are built: paths in code, export in every quality, playback in the 3D view.
 
 ## Why this is interesting here
 
@@ -38,9 +38,9 @@
 | **R3b** cards, big scenes | Foliage cards, levels of detail and culling as in the working render. | The textured garden reaches the look target. |
 | **R4** in the browser | A "Realtime" mode in the 3D view. Presentation mode shows it, not the working render, while the camera moves. | The browser's image equals the native one within the tolerance of LADDER-NATIVE. No frames while idle. One GPU device. |
 | **R5** speed gate | `profile.rs` covers the new render. Quality steps down on slow GPUs (shadow samples, ray resolution) by measured frame time. | The speed targets above, measured on GPU-A and GPU-B. |
-| **F0** camera path *(decided)* | `camera` as a function of time in scripts, sampled per frame. Helpers in a script library: smooth paths through points, constant speed, easing, look-ahead, orbit, and following a curve drawn in the plan at eye height. | A path's position, speed and view direction match closed forms on a line and a circle. |
-| **F1** video export *(decided)* | `cad.renderVideo`: a job on the server that outlives the script's time limit, with progress and cancel. The only outputs are AV1 in MP4 and numbered PNGs. Optional motion blur from several sub-frames. | A 10 s clip of the room has the right frame count, size and duration in an independent player. Two exports are identical. |
-| **F2** playback in the view *(decided)* | Play, pause and scrub the same path in the 3D view. | The frame at time t equals the exported frame. |
+| **F0** camera path *(built)* | `camera` as a function of time in scripts, sampled per frame. Helpers in a script library: smooth paths through points, constant speed, easing, look-ahead, orbit, and following a curve drawn in the plan at eye height. | A path's position, speed and view direction match closed forms on a line and a circle. |
+| **F1** video export *(built)* | `cad.renderVideo`: a job on the server that outlives the script's time limit, with progress and cancel. The only outputs are AV1 in MP4 and numbered PNGs. Optional motion blur from several sub-frames. | A 10 s clip of the room has the right frame count, size and duration in an independent player. Two exports are identical. |
+| **F2** playback in the view *(built)* | Play, pause and scrub the same path in the 3D view. | The frame at time t equals the exported frame. |
 | **R🎯** vision | A script models a house, walks through it at eye height and writes the video, in less time than the video lasts. | |
 
 ## Risks
@@ -80,7 +80,7 @@
 
 The cache itself matters, finer cells hardly do. Ruled out by reasoning, not by a trial: a probe volume, whose spacing would have to be below the 18 mm of a board; texels per surface, which need an unwrapping and waste memory on large flat faces; light stored per sun direction, which blurs the key light. A screen-space occlusion term was not added: shelves, contacts and corners are within the target without one.
 
-**Scores** (with the lamps of R3a built in) against the committed `*-render.png`, 960x640, mean ꟻLIP / RMS in display levels:
+**Scores** (with the lamps of R3a built in, but from before stray rays were shared; not measured again since) against the committed `*-render.png`, 960x640, mean ꟻLIP / RMS in display levels:
 
 | Example | Working | Realtime | What differs |
 |---|---|---|---|
@@ -115,7 +115,7 @@ Example 12 has no presentation image. The bake of 11 has another ground colour t
 | 03 bookshelf | 53 ms | 393 ms (7x) | 1883 ms (36x) | 22 s |
 | 01 pipe flange | 94 ms | 585 ms (6x) | 2718 ms (29x) | 36 s |
 
-Relighting is most of an orbit frame under the studio's light: the shadow maps and every bounce round are done again. On real hardware, measure with `cargo run -p cadview-render3d --release --example profile -- examples/3d/09-room.bake3d --size 1920x1080 --orbit 120`.
+Relighting is most of an orbit frame under the studio's light: the shadow maps and every bounce round are done again. On real hardware, measure with `cargo run -p cadview-render3d --release --example profile -- examples/3d/09-room.bake3d --size 1920x1080 --orbit 120`, and indoors under lamps with `examples/3d/16-evening-walk.bake3d` and `--turn 120`.
 
 ### R3a: lamps
 
@@ -125,6 +125,8 @@ Point, spot and string lights and emitting parts light the scene in `quality: "r
 
 - **Shadow maps, drawn once.** Lamps stand still, so the strongest get maps that last as long as the scene: a cube for a point light, one map for a narrow spot. A frame only reads them. The width of a penumbra follows the lamp's radius: each of 32 points on the lamp looks for what hides it, near the lamp (its own housing) and far from it.
 - **The cache carries the rest.** Every node sends 8 rays to every lamp, once. Through clear glass they pass, tinted. A long string is split into groups of at most 8 bulbs. Lamps without a map get their shadows from the nodes too, so more lamps cost rays once, not time per frame.
+- **Stray rays are shared, not dropped.** A node may meet something small and bright (the inside of a lampshade) with one ray that its neighbours miss. What single rays bring beyond four times the rays around them is kept apart and spread over the nodes within two and a half cells on the same surface, and over theirs, as long as no wall stands between. The rest of a node's light keeps its narrower mean, so contacts stay sharp.
+- **Nodes under a wall say nothing.** Where a floor runs on beneath a wall, a ray that lands beside the wall takes the nearest node in the open, not one under the wall. Without that a thin bright line ran along the wall's foot.
 - **Emitting parts.** A compact one (a globe, a bulb) is a lamp with a map. A large flat one (a ceiling panel) gives each pixel the closed form of a polygon light, times the share of it the nodes see.
 - **Dimming is free.** Brightness is not part of what was traced: a lamp switched brighter or darker needs no rays and no maps.
 
@@ -142,6 +144,7 @@ Point, spot and string lights and emitting parts light the scene in `quality: "r
 | A dark room beside a lit one, wall of 100 mm | 0 in the dark room, 6.8 beside it |
 | A post a metre from a lamp that stands on a post of its own | black along its shadow, full light 60 mm beside it |
 | A lamp in a closed drum of 4 mm | no lit pixel on its outline |
+| The foot of a wall on a floor that runs on beneath it | no brighter than the wall above (3.4 % brighter without the rule) |
 | Twice the power | 2.0000 times the light, no rays |
 | A walk in 12 mm steps | a place on the wall changes by at most 1.6 % from frame to frame |
 | A walk across level switches | nothing traced again, and the same bytes as a fresh frame |
@@ -162,7 +165,7 @@ Cost, relative only (software GPU, 480x320, 25 views of this house, median): 59 
 **Crude or missing**
 
 - Two faces in exactly the same plane (a doorway cut down to the top of the floor) flicker as the camera moves, as in every raster render. Cut a little deeper.
-- A few nodes near corners have no neighbour that sees the same and keep their own noise: patches of up to 10 levels on dim walls, standing still.
+- Dim walls keep faint uneven patches near corners and edges, standing still. They were up to 10 levels before stray rays were shared (below).
 - On a software GPU single pixels on the outline of an open lampshade show its lit inside. The same rasterizer error made lit dots on closed parts; those no longer draw back faces. Not checked on real hardware.
 - At the dark end of a wide penumbra, a shade's edge lets through up to 4 % of full light too much.
 - Smooth metal and glass show the blurred surroundings, not their neighbours. Glass does not bend or tint what is behind it, and casts no shadow in the sun (R2). Lamps do shine through it, tinted.
@@ -170,3 +173,13 @@ Cost, relative only (software GPU, 480x320, 25 views of this house, median): 59 
 - Foliage cards test alpha once per pixel and hardly shade each other. A card that turns to the camera keeps the light and the shadow of its place at rest, not of the way it turns. Authored levels switch as in the working render; automatic ones are not used (R3b).
 - Edges made by a clip plane are not smoothed: the clip is tested once per pixel.
 - Whenever the sun turns, all bounce rounds run again. It is the largest cost of an orbit frame on a software GPU; on a real one it is not measured (R5). Fewer rounds, or fewer nodes relit per frame, are the first things to try.
+
+**As a film.** `examples/3d/16-evening-walk.js` walks through three rooms lit by lamps alone. Exported small with `cad.renderVideo` (480x270, 148 frames, software GPU), the video and the numbered pictures are complete, and eight frames compared in Chromium match their pictures in time and, within the encoder's loss, in colour.
+
+### F0 to F2: films
+
+**F0.** `camera` is a function of seconds, sampled in the script once per frame (frame i at i / fps, the last at duration - 1 / fps). The `flythrough` library comes with the server: walks along points (centripetal Catmull-Rom) or a drawn curve at constant speed, a gaze that averages the route ahead, orbits, holds, joins. Core gained `pointsAlong`, exact points and tangents at a distance along any curve. Position, speed and view direction match closed forms on a line and a circle.
+
+**F1.** `cad.renderVideo` starts a server job that outlives the script, with progress and cancel from scripts, the browser and HTTP; `--exec` waits for it. AV1 in MP4 (rav1e, own muxer, index first, BT.709 limited range) and numbered PNGs. One renderer serves all frames, in all three qualities; the realtime one works out the scene's light at the first frame and keeps it. Checked in Chromium: frame count, size, duration, seeking and colour. Two exports of the furnished room are byte-identical. Speed is measured on a software GPU only.
+
+**F2.** `cad.view3d.play` plays the same sampled path, with play, pause, scrub and loop in a bar. Four compared frames equal the exported pictures exactly. No frames are drawn when nothing plays. The browser plays in working quality; realtime comes with R4.

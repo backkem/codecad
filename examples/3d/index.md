@@ -297,3 +297,18 @@ is the view at 2.4 seconds.
 [JS source](15-room-walk.js)
 
 ![A walk through the room](15-room-walk.png)
+
+## 16 - A walk through a lamp-lit flat at night
+
+Three furnished rooms lit by lamps alone: a shaded floor lamp, a pendant in
+a glass globe and a string of bulbs in the living room, two spots and a
+glowing panel in the hall, and a bedroom that gets its light through the
+door. The film and the picture use `quality: "realtime"`: shadows, pools of
+light and what the walls throw back are worked out once for the whole walk.
+The script checks that no parts overlap, that every bulb sits inside its
+shade or globe and that the walk keeps clear of the furniture and the door
+frames. The film goes to `target/3d-views/`; the picture is its first frame.
+
+[JS source](16-evening-walk.js)
+
+![A lamp-lit living room at night](16-evening-walk.png)

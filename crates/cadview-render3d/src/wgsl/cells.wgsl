@@ -5,7 +5,7 @@
 // laid out as: header (0..2 lattice origin, 3 size of a level 0 cell, 4
 // nodes, 5 first word of the table, 6 its index mask, 7 finest level, 8 the
 // level parts start at, 9 where the lamps' table starts, 10 where the nodes'
-// neighbours start), the nodes from word 16, the hash table, eight
+// neighbours start), the nodes from word 16, the hash table, twice eight
 // neighbours per node. A cache with no nodes has no table.
 
 const NO_CELL: u32 = 0xffffffffu;
@@ -41,6 +41,11 @@ fn node_at(i: u32) -> LightNode {
     o.inst = cache[w + 4u];
     o.size = bitcast<f32>(cache[w + 5u]);
     return o;
+}
+
+// Does a node lie under another part?
+fn node_buried(i: u32) -> bool {
+    return (cache[16u + 8u * i + 6u] & 2u) != 0u;
 }
 
 // Which of nine sets of ray directions a node sends.

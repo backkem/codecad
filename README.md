@@ -45,7 +45,8 @@ tool and the data.
 - **Checks**: set queries (overlaps, contacts, distances, containment) for
   rules you write in script.
 - **Renders**: a fast working render and a path-traced presentation
-  render, in the viewer and to PNG.
+  render, in the viewer and to PNG; a realtime render close to the
+  path-traced look, for films and PNGs.
 - **Films**: a camera written as a function of time, exported as AV1 in
   MP4 and played in the 3D view.
 - **Drawings from models**: exact projected views (`cad.project`) for

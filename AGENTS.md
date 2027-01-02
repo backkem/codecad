@@ -199,7 +199,9 @@ crates/
       src/cpu.rs              # CPU rasterizer (vello_cpu), the fallback without a GPU
       src/options.rs          # RenderOptions (the cad.render JSON), Backend
       src/lib.rs              # render_png / render_rgba: Auto|Gpu|Cpu, PNG encode
+      src/flip.rs             # FLIP: how different two images look to an eye
       examples/pngdiff.rs     # compare two PNGs (fraction of differing pixels)
+      examples/flip.rs        # mean FLIP and RMS of two PNGs, with an error map
       examples/render.rs      # batch DWG -> PNG with timings
     cadview-render3d/         # backends for core's Frame3d (no CAD logic, no kernel)
       src/lib.rs              # Renderer3d trait (progressive-capable), Gpu, Target
@@ -207,9 +209,20 @@ crates/
                               #   that mirrors scene3d::shade, edge lines (+ .wgsl)
       src/trace.rs            # presentation quality: progressive path tracer
                               #   (trace.wgsl compute, resolve.wgsl tone curve)
+      src/realtime.rs         # realtime quality: one raster pass in linear light,
+                              #   4x MSAA, soft shadows (+ .wgsl)
+      src/light_cells.rs      #   the cells on surfaces that keep the sky's, the
+                              #   lamps' and all bounced light (traced and summed
+                              #   by light.wgsl, once per scene)
+      src/lamps.rs            #   lamps and glowing parts: shadow maps, groups of
+                              #   bulbs (+ nearest.wgsl)
+      src/gpu_scene.rs        # the scene's buffers for both tracers of rays
+      src/wgsl/               # shading shared by trace.wgsl and realtime.wgsl:
+                              #   surfaces, lobes, sky, sun, lamps, rays, tone curve
       src/bvh.rs              #   binned-SAH BVH per mesh + one over instances
       src/options.rs          # RenderOptions3d: size, pixelRatio, background,
-                              #   quality (working | presentation), spp, seed
+                              #   quality (working | realtime | presentation), spp,
+                              #   seed
       src/sequence.rs         # many frames of one scene with one renderer; motion
                               #   blur in linear light
       src/headless.rs         # render_rgba / render_png / render_radiance on
@@ -219,7 +232,10 @@ crates/
       examples/bake.rs        # a .bake3d -> PNG natively, no kernel (the browser
                               #   3D view's reference)
       examples/profile.rs     # a .bake3d stage by stage: load, scene, frame,
-                              #   raster and tracer shots, what instances share
+                              #   raster and tracer shots, what instances share;
+                              #   --orbit / --turn: frame times of the realtime
+                              #   render along a camera move
+      examples/walk.rs        # one .bake3d from a list of cameras
     cadview-video/            # RGBA frames -> AV1 in MP4 (rav1e, own MP4 boxes),
                               #   native only, no CAD types
       src/color.rs            # sRGB to BT.709 4:2:0, limited range
@@ -830,10 +846,12 @@ channel).
 
 `cadview-render3d` renders a `cadview_core::scene3d::Scene3d` (triangle
 meshes, placements, materials, a camera) headless, on the same
-process-wide GPU device as the 2D renderer, in two qualities that draw the
+process-wide GPU device as the 2D renderer, in three qualities that draw the
 same scene and camera: working (shaded raster with edges and outlines,
-ambient occlusion, an optional ground, clip planes for cutaways) and
-presentation (a progressive path tracer on plain compute shaders:
+ambient occlusion, an optional ground, clip planes for cutaways), realtime
+(close to presentation's look from one raster pass; light that does not
+depend on the view is worked out once per scene, docs/LADDER-REALTIME.md;
+not in the browser yet) and presentation (a progressive path tracer on plain compute shaders:
 `quality: "presentation"`, `spp`, `seed`, `materials`, `environment`,
 `exposure`, `lights`, `cards` in `cad.render`; image textures on
 materials in both qualities; design §9, ladder 3D5a). The same scene,
@@ -851,6 +869,13 @@ cargo run -p solid-harness --release --example render_corpus -- out/
 # Presentation evidence: furnace, closed-form irradiance, shadow, glass
 # displacement, determinism, convergence, silhouettes, patterns, clamp
 cargo test -p cadview-render3d --release --test present -- --nocapture
+# Realtime evidence: lamps, penumbras and panels against closed forms, leaks,
+# a walk that traces nothing again
+cargo test -p cadview-render3d --release --test realtime -- --nocapture
+# Frame times of the realtime render (indoors; --orbit 120 for an object).
+# They mean something on a real GPU only
+cargo run -p cadview-render3d --release --example profile -- \
+  examples/3d/16-evening-walk.bake3d --size 1920x1080 --turn 120
 # The 3D examples write NN-name-render.png (path traced) to target/3d-views/
 cargo run -p cadview-server --release -- --exec examples/3d/03-bookshelf.js
 ```

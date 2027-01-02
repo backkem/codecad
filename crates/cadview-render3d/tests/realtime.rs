@@ -943,6 +943,35 @@ fn lamplight_adds_up_in_a_hollow_sphere() {
     assert!(lo > 0.94 * want && hi < 1.06 * want);
 }
 
+/// A wall on a floor that runs on beneath it, under an open sky: the corner
+/// at the wall's foot sees the least light, so there is no bright line along it
+/// (nodes hidden under the wall once let the rest of the view stand in).
+#[test]
+fn the_foot_of_a_wall_has_no_bright_line() {
+    let test = "the_foot_of_a_wall_has_no_bright_line";
+    for x in [0.0, 37.0, 71.0] {
+        let mut s = lit_by(env(1.0, None));
+        let w = lambert(0.6);
+        cuboid(&mut s, [-3000.0, -3000.0, -20.0], [3000.0, 3000.0, 0.0], w);
+        cuboid(&mut s, [x, -3000.0, 0.0], [x + 100.0, 3000.0, 2500.0], w);
+        s.camera = Camera3d::new(NamedView::Left, Projection::Orthographic);
+        s.camera.target = Point3::new(x, 0.0, 120.0);
+        s.camera.distance = 0.5 * 300.0 / (0.5 * s.camera.fov_y).tan();
+        let Some(r) = linear(test, &s, 300, 150) else {
+            return;
+        };
+        let row = |z: f64| -> f64 {
+            (-10..=10)
+                .map(|k| r.at(pixel(&s, 300, 150, Point3::new(x, 12.0 * f64::from(k), z))))
+                .sum::<f64>()
+                / 21.0
+        };
+        let (foot, above) = (row(5.0), row(200.0));
+        eprintln!("wall at {x}: {foot:.4} at its foot, {above:.4} above");
+        assert!(foot < 1.005 * above, "{foot} {above}");
+    }
+}
+
 /// A lit room beside a dark one, 100 mm of wall between them: nothing of
 /// the light comes through.
 #[test]
